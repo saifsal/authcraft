@@ -1,0 +1,13 @@
+[package]
+name = "jose-cli"
+version = "0.1.0"
+edition = "2021"
+description = "CLI for the identity-provider JOSE layer (verify, keygen, sign, jwks, gen-vectors)."
+publish = false
+
+[[bin]]
+name = "jose-cli"
+path = "src/main.rs"
+
+[dependencies]
+jose = { path = "../jose" }

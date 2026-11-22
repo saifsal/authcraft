@@ -1,4 +1,4 @@
-//! Axum HTTP surface for authcraft OAuth + OIDC (ADR 0005, ADR 0006).
+//! Axum HTTP surface for authcraft OAuth + OIDC + authn (ADR 0005–0010).
 
 #![forbid(unsafe_code)]
 
@@ -19,11 +19,19 @@ use oauth::{
 };
 use serde::Deserialize;
 
+/// Password accepted; waiting for second factor before `finish_authorize`.
+#[derive(Debug, Clone)]
+struct MfaPending {
+    username: String,
+    login: LoginSubject,
+}
+
 /// Shared application state.
 #[derive(Clone)]
 pub struct AppState {
     pub server: Arc<AuthorizationServer>,
     pending: Arc<Mutex<HashMap<String, PendingAuthorization>>>,
+    mfa_pending: Arc<Mutex<HashMap<String, MfaPending>>>,
 }
 
 impl AppState {
@@ -31,13 +39,15 @@ impl AppState {
         Self {
             server: Arc::new(AuthorizationServer::new(config, clients, signing)),
             pending: Arc::new(Mutex::new(HashMap::new())),
+            mfa_pending: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub fn demo() -> Self {
         let key = generate_signing_key(Alg::EdDSA).expect("generate EdDSA key");
-        Self::new(
-            ServerConfig::new("http://127.0.0.1:8089", "api"),
+        let state = Self::new(
+            // localhost (not 127.0.0.1) so WebAuthn RP checks accept the demo origin.
+            ServerConfig::new("http://localhost:8089", "api"),
             vec![Client {
                 client_id: "spa".into(),
                 redirect_uris: vec![
@@ -46,7 +56,9 @@ impl AppState {
                 ],
             }],
             key,
-        )
+        );
+        state.server.seed_demo_users();
+        state
     }
 }
 
@@ -61,6 +73,12 @@ pub fn app(state: AppState) -> Router {
         .route("/authorize", get(authorize))
         .route("/par", post(par))
         .route("/login", get(login_get).post(login_post))
+        .route("/login/mfa", get(mfa_get).post(mfa_post))
+        .route("/login/mfa/webauthn/start", post(mfa_webauthn_start))
+        .route("/login/mfa/webauthn/finish", post(mfa_webauthn_finish))
+        .route("/enroll/totp", post(enroll_totp))
+        .route("/enroll/webauthn/start", post(enroll_webauthn_start))
+        .route("/enroll/webauthn/finish", post(enroll_webauthn_finish))
         .route("/token", post(token))
         .route("/userinfo", get(userinfo))
         .route("/revoke", post(revoke))
@@ -177,28 +195,34 @@ async fn par(State(state): State<AppState>, Form(form): Form<ParForm>) -> Respon
     }
 }
 
-async fn login_get() -> Html<&'static str> {
-    Html(
+fn login_page(error: Option<&str>) -> Html<String> {
+    let err = error
+        .map(|e| format!("<p style=\"color:red\">{e}</p>"))
+        .unwrap_or_default();
+    Html(format!(
         r#"<!doctype html>
 <html><head><title>authcraft login</title></head>
 <body>
-  <h1>Stub login</h1>
-  <p>Educational stub — no password (ADR 0005 / ADR 0006).</p>
+  <h1>Login</h1>
+  <p>Educational Argon2id passwords (ADR 0010). Demo user <code>alice</code> / <code>password</code>.</p>
+  {err}
   <form method="post" action="/login">
-    <label>Subject <input name="subject" value="alice" /></label>
-    <label>Name <input name="name" value="Alice" /></label>
-    <label>Email <input name="email" value="alice@example.com" /></label>
-    <button type="submit">Continue</button>
+    <label>Username <input name="username" value="alice" autocomplete="username" /></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" /></label>
+    <button type="submit">Sign in</button>
   </form>
-</body></html>"#,
-    )
+</body></html>"#
+    ))
+}
+
+async fn login_get() -> Html<String> {
+    login_page(None)
 }
 
 #[derive(Debug, Deserialize)]
 pub struct LoginForm {
-    pub subject: String,
-    pub name: Option<String>,
-    pub email: Option<String>,
+    pub username: String,
+    pub password: String,
 }
 
 fn cookie_ticket(headers: &HeaderMap) -> Option<String> {
@@ -212,8 +236,16 @@ fn cookie_ticket(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-fn nonempty_opt(s: Option<String>) -> Option<String> {
-    s.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+fn redirect_with_code(success: &oauth::AuthorizationSuccess) -> Response {
+    let mut url = url::Url::parse(&success.redirect_uri).expect("validated redirect_uri");
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("code", &success.code);
+        if let Some(state_param) = &success.state {
+            q.append_pair("state", state_param);
+        }
+    }
+    Redirect::to(url.as_str()).into_response()
 }
 
 async fn login_post(
@@ -224,6 +256,37 @@ async fn login_post(
     let Some(ticket) = cookie_ticket(&headers) else {
         return (StatusCode::BAD_REQUEST, "missing login ticket").into_response();
     };
+    let has_pending = {
+        let map = state.pending.lock().expect("pending lock");
+        map.contains_key(&ticket)
+    };
+    if !has_pending {
+        return (StatusCode::BAD_REQUEST, "unknown or expired login").into_response();
+    }
+
+    let username = form.username.trim().to_owned();
+    let login = match state
+        .server
+        .authenticate_password(&username, &form.password)
+    {
+        Ok(login) => login,
+        Err(_) => {
+            return (StatusCode::UNAUTHORIZED, login_page(Some("Invalid username or password")))
+                .into_response();
+        }
+    };
+
+    if state.server.user_mfa_enrolled(&username) {
+        state.mfa_pending.lock().expect("mfa lock").insert(
+            ticket,
+            MfaPending {
+                username,
+                login,
+            },
+        );
+        return Redirect::to("/login/mfa").into_response();
+    }
+
     let pending = {
         let mut map = state.pending.lock().expect("pending lock");
         map.remove(&ticket)
@@ -232,24 +295,265 @@ async fn login_post(
         return (StatusCode::BAD_REQUEST, "unknown or expired login").into_response();
     };
 
-    let login = LoginSubject {
-        subject: form.subject.trim().to_owned(),
-        name: nonempty_opt(form.name),
-        email: nonempty_opt(form.email),
+    match state.server.finish_authorize(pending, &login, now_unix()) {
+        Ok(success) => redirect_with_code(&success),
+        Err(err) => (StatusCode::BAD_REQUEST, err.code()).into_response(),
+    }
+}
+
+fn mfa_page(error: Option<&str>) -> Html<String> {
+    let err = error
+        .map(|e| format!("<p style=\"color:red\">{e}</p>"))
+        .unwrap_or_default();
+    Html(format!(
+        r#"<!doctype html>
+<html><head><title>authcraft MFA</title></head>
+<body>
+  <h1>Two-factor authentication</h1>
+  <p>Enter a TOTP code if enrolled, or complete WebAuthn via the JSON MFA endpoints (ADR 0010).</p>
+  {err}
+  <form method="post" action="/login/mfa">
+    <label>Code <input name="code" inputmode="numeric" autocomplete="one-time-code" /></label>
+    <button type="submit">Verify TOTP</button>
+  </form>
+</body></html>"#
+    ))
+}
+
+async fn mfa_get() -> Html<String> {
+    mfa_page(None)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MfaForm {
+    pub code: String,
+}
+
+async fn mfa_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<MfaForm>,
+) -> Response {
+    let Some(ticket) = cookie_ticket(&headers) else {
+        return (StatusCode::BAD_REQUEST, "missing login ticket").into_response();
+    };
+    let mfa = {
+        let map = state.mfa_pending.lock().expect("mfa lock");
+        map.get(&ticket).cloned()
+    };
+    let Some(mfa) = mfa else {
+        return (StatusCode::BAD_REQUEST, "no MFA session").into_response();
     };
 
-    match state.server.finish_authorize(pending, &login, now_unix()) {
-        Ok(success) => {
-            let mut url = url::Url::parse(&success.redirect_uri).expect("validated redirect_uri");
-            {
-                let mut q = url.query_pairs_mut();
-                q.append_pair("code", &success.code);
-                if let Some(state_param) = &success.state {
-                    q.append_pair("state", state_param);
-                }
+    if !state.server.user_totp_enrolled(&mfa.username) {
+        return (
+            StatusCode::BAD_REQUEST,
+            mfa_page(Some("TOTP not enrolled; use WebAuthn MFA endpoints")),
+        )
+            .into_response();
+    }
+    if state
+        .server
+        .verify_totp(&mfa.username, &form.code, now_unix())
+        .is_err()
+    {
+        return (StatusCode::UNAUTHORIZED, mfa_page(Some("Invalid code"))).into_response();
+    }
+
+    state.mfa_pending.lock().expect("mfa lock").remove(&ticket);
+    let pending = {
+        let mut map = state.pending.lock().expect("pending lock");
+        map.remove(&ticket)
+    };
+    let Some(pending) = pending else {
+        return (StatusCode::BAD_REQUEST, "unknown or expired login").into_response();
+    };
+
+    match state
+        .server
+        .finish_authorize(pending, &mfa.login, now_unix())
+    {
+        Ok(success) => redirect_with_code(&success),
+        Err(err) => (StatusCode::BAD_REQUEST, err.code()).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EnrollTotpForm {
+    pub username: String,
+    pub password: String,
+}
+
+async fn enroll_totp(State(state): State<AppState>, Form(form): Form<EnrollTotpForm>) -> Response {
+    if state
+        .server
+        .authenticate_password(form.username.trim(), &form.password)
+        .is_err()
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "invalid_credentials" })),
+        )
+            .into_response();
+    }
+    match state
+        .server
+        .enroll_totp(form.username.trim(), &state.server.config.issuer)
+    {
+        Ok(enroll) => Json(serde_json::json!({
+            "secret": enroll.secret_b32,
+            "otpauth_uri": enroll.otpauth_uri,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.code() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EnrollWebauthnStartForm {
+    pub username: String,
+    pub password: String,
+}
+
+async fn enroll_webauthn_start(
+    State(state): State<AppState>,
+    Form(form): Form<EnrollWebauthnStartForm>,
+) -> Response {
+    if state
+        .server
+        .authenticate_password(form.username.trim(), &form.password)
+        .is_err()
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "invalid_credentials" })),
+        )
+            .into_response();
+    }
+    match state.server.webauthn_start_registration(form.username.trim()) {
+        Ok(ccr) => Json(ccr).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.code() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EnrollWebauthnFinishBody {
+    pub username: String,
+    pub credential: serde_json::Value,
+}
+
+async fn enroll_webauthn_finish(
+    State(state): State<AppState>,
+    Json(body): Json<EnrollWebauthnFinishBody>,
+) -> Response {
+    let reg: webauthn_rs::prelude::RegisterPublicKeyCredential =
+        match serde_json::from_value(body.credential) {
+            Ok(v) => v,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "invalid_mfa" })),
+                )
+                    .into_response();
             }
-            Redirect::to(url.as_str()).into_response()
+        };
+    match state
+        .server
+        .webauthn_finish_registration(body.username.trim(), &reg)
+    {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.code() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn mfa_webauthn_start(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(ticket) = cookie_ticket(&headers) else {
+        return (StatusCode::BAD_REQUEST, "missing login ticket").into_response();
+    };
+    let username = {
+        let map = state.mfa_pending.lock().expect("mfa lock");
+        map.get(&ticket).map(|m| m.username.clone())
+    };
+    let Some(username) = username else {
+        return (StatusCode::BAD_REQUEST, "no MFA session").into_response();
+    };
+    match state
+        .server
+        .webauthn_start_authentication(&ticket, &username)
+    {
+        Ok(rcr) => Json(rcr).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.code() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn mfa_webauthn_finish(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(credential): Json<serde_json::Value>,
+) -> Response {
+    let Some(ticket) = cookie_ticket(&headers) else {
+        return (StatusCode::BAD_REQUEST, "missing login ticket").into_response();
+    };
+    let mfa = {
+        let map = state.mfa_pending.lock().expect("mfa lock");
+        map.get(&ticket).cloned()
+    };
+    let Some(mfa) = mfa else {
+        return (StatusCode::BAD_REQUEST, "no MFA session").into_response();
+    };
+    let auth: webauthn_rs::prelude::PublicKeyCredential = match serde_json::from_value(credential)
+    {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "invalid_mfa" })),
+            )
+                .into_response();
         }
+    };
+    if state
+        .server
+        .webauthn_finish_authentication(&ticket, &mfa.username, &auth)
+        .is_err()
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "invalid_mfa" })),
+        )
+            .into_response();
+    }
+
+    state.mfa_pending.lock().expect("mfa lock").remove(&ticket);
+    let pending = {
+        let mut map = state.pending.lock().expect("pending lock");
+        map.remove(&ticket)
+    };
+    let Some(pending) = pending else {
+        return (StatusCode::BAD_REQUEST, "unknown or expired login").into_response();
+    };
+
+    match state
+        .server
+        .finish_authorize(pending, &mfa.login, now_unix())
+    {
+        Ok(success) => redirect_with_code(&success),
         Err(err) => (StatusCode::BAD_REQUEST, err.code()).into_response(),
     }
 }

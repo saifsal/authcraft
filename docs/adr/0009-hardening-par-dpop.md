@@ -1,0 +1,47 @@
+# ADR 0009: M4 hardening (PAR + DPoP)
+
+- **Status:** Accepted (amended as M4 slices land)
+- **Date:** 2026-11-22
+
+## Context
+
+M1–M3 deliver authorization code + PKCE, OIDC, and token lifecycle. RFC 9700
+and modern clients expect pushed authorization requests and sender-constrained
+access tokens. M4 adds those without confidential-client auth or real login.
+
+## Decision — B1: PAR (RFC 9126)
+
+1. `POST /par` accepts the same form fields as `/authorize` (`response_type`,
+   `client_id`, `redirect_uri`, PKCE S256, optional `state`/`scope`/`nonce`).
+2. Success: `request_uri` =
+   `urn:ietf:params:oauth:request_uri:<opaque>` and `expires_in` (default **60**).
+3. `GET /authorize` may use `client_id` + `request_uri` instead of the full
+   query. The URI is **single-use**. Wrong `client_id`, unknown, expired, or
+   replayed URI → `invalid_request`.
+4. PAR is **optional**; direct `/authorize` remains valid.
+   `require_pushed_authorization_requests` is `false` in discovery.
+5. In-memory `ParStore` only.
+
+## Amendments
+
+### B2 — DPoP (RFC 9449)
+
+1. Optional: without a `DPoP` header, `/token` issues Bearer access tokens (no
+   `cnf`).
+2. With `DPoP`: verify EdDSA proof (`typ`=`dpop+jwt`, embedded `jwk`, `htm`/`htu`,
+   `iat` within 120s, unique `jti`); mint access token with
+   `cnf: {"jkt":"<thumbprint>"}` and `token_type`=`DPoP`.
+3. Embedded `jwk` is verified only for DPoP proofs (ADR 0003 still ignores
+   header `jwk` for ordinary access-token verification).
+4. If an access token has `cnf.jkt`, `/userinfo` requires a matching DPoP proof.
+5. Discovery lists `dpop_signing_alg_values_supported: ["EdDSA"]`.
+
+## Consequences
+
+- Front-channel authorization queries stay short when clients use PAR.
+- Existing M1/M2/M3 demos keep working without PAR.
+
+## Alternatives considered
+
+- **Require PAR for all clients.** Rejected for this educational slice.
+- **JAR / request objects.** Deferred; PAR body is enough for M4.

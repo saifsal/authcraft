@@ -1,4 +1,4 @@
-//! Authorization-code + PKCE + OIDC orchestration (ADR 0005, ADR 0006).
+//! Authorization-code + PKCE + OIDC + refresh orchestration (ADR 0005–0008).
 
 use std::sync::Mutex;
 
@@ -8,12 +8,16 @@ use jose::jwk::PublicKey;
 use jose::jwks::Jwks;
 use jose::signing::SigningKey;
 use jose::verify::{self, Policy};
+use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::client::{Client, ClientRegistry};
 use crate::code::{AuthorizationCode, CodeStore, DEFAULT_CODE_TTL_SECS};
+use crate::denylist::JtiDenylist;
 use crate::error::OAuthError;
 use crate::id_token::{self, IdTokenClaims};
+use crate::keyring::{Keyring, DEFAULT_VERIFY_GRACE_SECS};
 use crate::pkce::{self, require_s256_method};
+use crate::refresh::{RefreshStore, DEFAULT_REFRESH_TOKEN_TTL_SECS};
 use crate::token::{self, TokenClaims, DEFAULT_ACCESS_TOKEN_TTL_SECS};
 
 /// Server configuration shared by the library and HTTP binder.
@@ -23,6 +27,8 @@ pub struct ServerConfig {
     pub audience: String,
     pub code_ttl_secs: i64,
     pub access_token_ttl_secs: i64,
+    pub refresh_token_ttl_secs: i64,
+    pub verify_grace_secs: i64,
 }
 
 impl ServerConfig {
@@ -32,6 +38,8 @@ impl ServerConfig {
             audience: audience.into(),
             code_ttl_secs: DEFAULT_CODE_TTL_SECS,
             access_token_ttl_secs: DEFAULT_ACCESS_TOKEN_TTL_SECS,
+            refresh_token_ttl_secs: DEFAULT_REFRESH_TOKEN_TTL_SECS,
+            verify_grace_secs: DEFAULT_VERIFY_GRACE_SECS,
         }
     }
 }
@@ -80,6 +88,7 @@ pub struct TokenSuccess {
     pub token_type: &'static str,
     pub expires_in: i64,
     pub id_token: Option<String>,
+    pub refresh_token: Option<String>,
 }
 
 /// Authorize query parameters (already decoded by the HTTP layer).
@@ -103,6 +112,7 @@ pub struct TokenRequest {
     pub redirect_uri: String,
     pub client_id: String,
     pub code_verifier: String,
+    pub refresh_token: String,
 }
 
 /// UserInfo response claims.
@@ -113,56 +123,177 @@ pub struct UserInfo {
     pub email: Option<String>,
 }
 
+/// RFC 7662 introspection result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Introspection {
+    pub active: bool,
+    pub client_id: Option<String>,
+    pub sub: Option<String>,
+    pub scope: Option<String>,
+    pub exp: Option<i64>,
+    pub iat: Option<i64>,
+    pub token_type: Option<&'static str>,
+}
+
+impl Introspection {
+    fn inactive() -> Self {
+        Self {
+            active: false,
+            client_id: None,
+            sub: None,
+            scope: None,
+            exp: None,
+            iat: None,
+            token_type: None,
+        }
+    }
+}
+
+/// Hint for revoke/introspect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenTypeHint {
+    AccessToken,
+    RefreshToken,
+    None,
+}
+
+impl TokenTypeHint {
+    pub fn parse(s: Option<&str>) -> Self {
+        match s {
+            Some("access_token") => Self::AccessToken,
+            Some("refresh_token") => Self::RefreshToken,
+            _ => Self::None,
+        }
+    }
+}
+
 /// In-memory authorization server.
 pub struct AuthorizationServer {
     pub config: ServerConfig,
     pub clients: ClientRegistry,
     codes: Mutex<CodeStore>,
-    pkcs8: Vec<u8>,
-    public: PublicKey,
+    refresh: Mutex<RefreshStore>,
+    denylist: Mutex<JtiDenylist>,
+    keys: Mutex<Keyring>,
 }
 
 impl AuthorizationServer {
     pub fn new(config: ServerConfig, clients: Vec<Client>, signing: SigningKey) -> Self {
+        let grace = config.verify_grace_secs;
         Self {
             config,
             clients: ClientRegistry::new(clients),
             codes: Mutex::new(CodeStore::new()),
-            pkcs8: signing.pkcs8,
-            public: signing.public,
+            refresh: Mutex::new(RefreshStore::new()),
+            denylist: Mutex::new(JtiDenylist::new()),
+            keys: Mutex::new(Keyring::from_signing_key(signing, grace)),
         }
     }
 
-    pub fn public_key(&self) -> &PublicKey {
-        &self.public
+    pub fn public_key(&self) -> PublicKey {
+        self.keys
+            .lock()
+            .expect("keys lock")
+            .current()
+            .public
+            .clone()
     }
 
-    /// Builds a JWKS document containing the signing public key.
+    /// Builds a JWKS document containing all keys still within verify grace.
     pub fn jwks_document(&self) -> String {
-        let kid = self.public.thumbprint();
-        match &self.public {
-            PublicKey::Ed25519 { x } => {
-                format!(
-                    r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","x":"{}","kid":"{kid}","alg":"EdDSA","use":"sig"}}]}}"#,
-                    b64url::encode(x)
-                )
-            }
-            PublicKey::P256 { x, y } => {
-                format!(
-                    r#"{{"keys":[{{"kty":"EC","crv":"P-256","x":"{}","y":"{}","kid":"{kid}","alg":"ES256","use":"sig"}}]}}"#,
-                    b64url::encode(x),
-                    b64url::encode(y)
-                )
-            }
-        }
+        self.jwks_document_at(0)
+    }
+
+    pub fn jwks_document_at(&self, now: i64) -> String {
+        self.keys
+            .lock()
+            .expect("keys lock")
+            .jwks_document(now)
+    }
+
+    /// Rotates the signing key; previous key remains in JWKS until grace ends.
+    pub fn rotate_signing_key(&self, now: i64) -> Result<(), OAuthError> {
+        let mut keys = self.keys.lock().map_err(|_| OAuthError::ServerError)?;
+        keys.rotate(now)
     }
 
     /// OpenID Provider metadata (ADR 0006).
     pub fn openid_configuration(&self) -> String {
         let iss = token::json_escape(&self.config.issuer);
         format!(
-            r#"{{"issuer":"{iss}","authorization_endpoint":"{iss}/authorize","token_endpoint":"{iss}/token","userinfo_endpoint":"{iss}/userinfo","jwks_uri":"{iss}/.well-known/jwks.json","response_types_supported":["code"],"grant_types_supported":["authorization_code"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["EdDSA"],"code_challenge_methods_supported":["S256"],"scopes_supported":["openid","profile","email"]}}"#
+            r#"{{"issuer":"{iss}","authorization_endpoint":"{iss}/authorize","token_endpoint":"{iss}/token","userinfo_endpoint":"{iss}/userinfo","revocation_endpoint":"{iss}/revoke","introspection_endpoint":"{iss}/introspect","jwks_uri":"{iss}/.well-known/jwks.json","response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["EdDSA"],"code_challenge_methods_supported":["S256"],"scopes_supported":["openid","profile","email"]}}"#
         )
+    }
+
+    fn verify_access_claims(
+        &self,
+        access_token: &str,
+        now: i64,
+    ) -> Result<jose::json::Value, OAuthError> {
+        let jwks = Jwks::parse(self.jwks_document_at(now).as_bytes())
+            .map_err(|_| OAuthError::ServerError)?;
+        let verified = verify::verify(
+            access_token.as_bytes(),
+            &jwks,
+            &Policy {
+                algorithms: vec![Alg::EdDSA],
+                issuer: Some(self.config.issuer.clone()),
+                audience: Some(self.config.audience.clone()),
+                now,
+                leeway: 0,
+                typ: Some("at+jwt".into()),
+                max_token_bytes: 8192,
+            },
+        )
+        .map_err(|_| OAuthError::InvalidToken)?;
+
+        if let Some(jti) = verified.claims.get("jti").and_then(|v| v.as_str()) {
+            let mut denylist = self.denylist.lock().map_err(|_| OAuthError::ServerError)?;
+            if denylist.is_revoked(jti, now) {
+                return Err(OAuthError::InvalidToken);
+            }
+        }
+        Ok(verified.claims)
+    }
+
+    fn new_jti() -> Result<String, OAuthError> {
+        let mut bytes = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| OAuthError::ServerError)?;
+        Ok(b64url::encode(&bytes))
+    }
+
+    fn mint_access(
+        &self,
+        subject: &str,
+        client_id: &str,
+        scope: Option<&str>,
+        name: Option<&str>,
+        email: Option<&str>,
+        now: i64,
+    ) -> Result<(String, i64), OAuthError> {
+        let exp = now.saturating_add(self.config.access_token_ttl_secs);
+        let jti = Self::new_jti()?;
+        let keys = self.keys.lock().map_err(|_| OAuthError::ServerError)?;
+        let current = keys.current();
+        let access_token = token::mint_access_token(
+            &current.pkcs8,
+            &current.public,
+            &TokenClaims {
+                iss: &self.config.issuer,
+                aud: &self.config.audience,
+                sub: subject,
+                client_id,
+                jti: &jti,
+                scope,
+                name,
+                email,
+                iat: now,
+                exp,
+            },
+        )?;
+        Ok((access_token, exp))
     }
 
     /// Validates authorize parameters. Does not issue a code until [`finish_authorize`].
@@ -230,11 +361,20 @@ impl AuthorizationServer {
         })
     }
 
-    /// Exchanges an authorization code for an access token (and ID token when `openid`).
+    /// Exchanges an authorization code or refresh token (ADR 0008).
     pub fn exchange_token(&self, req: &TokenRequest, now: i64) -> Result<TokenSuccess, OAuthError> {
-        if req.grant_type != "authorization_code" {
-            return Err(OAuthError::UnsupportedGrantType);
+        match req.grant_type.as_str() {
+            "authorization_code" => self.exchange_authorization_code(req, now),
+            "refresh_token" => self.exchange_refresh_token(req, now),
+            _ => Err(OAuthError::UnsupportedGrantType),
         }
+    }
+
+    fn exchange_authorization_code(
+        &self,
+        req: &TokenRequest,
+        now: i64,
+    ) -> Result<TokenSuccess, OAuthError> {
         self.clients.get(&req.client_id)?;
 
         let mut store = self.codes.lock().map_err(|_| OAuthError::ServerError)?;
@@ -246,29 +386,23 @@ impl AuthorizationServer {
         }
         pkce::verify_s256(&req.code_verifier, &record.code_challenge)?;
 
-        let exp = now.saturating_add(self.config.access_token_ttl_secs);
-        let access_token = token::mint_access_token(
-            &self.pkcs8,
-            &self.public,
-            &TokenClaims {
-                iss: &self.config.issuer,
-                aud: &self.config.audience,
-                sub: &record.subject,
-                client_id: &record.client_id,
-                scope: record.scope.as_deref(),
-                name: record.name.as_deref(),
-                email: record.email.as_deref(),
-                iat: now,
-                exp,
-            },
+        let (access_token, exp) = self.mint_access(
+            &record.subject,
+            &record.client_id,
+            record.scope.as_deref(),
+            record.name.as_deref(),
+            record.email.as_deref(),
+            now,
         )?;
 
         let id_token = if id_token::scope_has_openid(record.scope.as_deref()) {
             let nonce = record.nonce.as_deref().ok_or(OAuthError::ServerError)?;
             let at_hash = id_token::at_hash_eddsa(&access_token);
+            let keys = self.keys.lock().map_err(|_| OAuthError::ServerError)?;
+            let current = keys.current();
             Some(id_token::mint_id_token(
-                &self.pkcs8,
-                &self.public,
+                &current.pkcs8,
+                &current.public,
                 &IdTokenClaims {
                     iss: &self.config.issuer,
                     sub: &record.subject,
@@ -285,49 +419,181 @@ impl AuthorizationServer {
             None
         };
 
+        let refresh_exp = now.saturating_add(self.config.refresh_token_ttl_secs);
+        let mut refresh = self.refresh.lock().map_err(|_| OAuthError::ServerError)?;
+        let refresh_token = refresh.issue_new_family(
+            record.client_id.clone(),
+            record.subject.clone(),
+            record.scope.clone(),
+            record.name.clone(),
+            record.email.clone(),
+            refresh_exp,
+        )?;
+
         Ok(TokenSuccess {
             access_token,
             token_type: "Bearer",
             expires_in: self.config.access_token_ttl_secs,
             id_token,
+            refresh_token: Some(refresh_token),
         })
     }
 
-    /// Verifies a Bearer access token and returns UserInfo claims (ADR 0006).
-    pub fn userinfo(&self, access_token: &str, now: i64) -> Result<UserInfo, OAuthError> {
-        let jwks = Jwks::parse(self.jwks_document().as_bytes()).map_err(|_| OAuthError::ServerError)?;
-        let verified = verify::verify(
-            access_token.as_bytes(),
-            &jwks,
-            &Policy {
-                algorithms: vec![Alg::EdDSA],
-                issuer: Some(self.config.issuer.clone()),
-                audience: Some(self.config.audience.clone()),
-                now,
-                leeway: 0,
-                typ: Some("at+jwt".into()),
-                max_token_bytes: 8192,
-            },
-        )
-        .map_err(|_| OAuthError::InvalidToken)?;
+    fn exchange_refresh_token(
+        &self,
+        req: &TokenRequest,
+        now: i64,
+    ) -> Result<TokenSuccess, OAuthError> {
+        self.clients.get(&req.client_id)?;
+        if req.refresh_token.is_empty() {
+            return Err(OAuthError::InvalidRequest);
+        }
 
-        let sub = verified
-            .claims
+        let refresh_exp = now.saturating_add(self.config.refresh_token_ttl_secs);
+        let mut store = self.refresh.lock().map_err(|_| OAuthError::ServerError)?;
+        let (refresh_token, record) =
+            store.rotate(&req.refresh_token, &req.client_id, now, refresh_exp)?;
+        drop(store);
+
+        let (access_token, _) = self.mint_access(
+            &record.subject,
+            &record.client_id,
+            record.scope.as_deref(),
+            record.name.as_deref(),
+            record.email.as_deref(),
+            now,
+        )?;
+
+        Ok(TokenSuccess {
+            access_token,
+            token_type: "Bearer",
+            expires_in: self.config.access_token_ttl_secs,
+            id_token: None,
+            refresh_token: Some(refresh_token),
+        })
+    }
+
+    /// Verifies a Bearer access token and returns UserInfo claims (ADR 0006 / 0008).
+    pub fn userinfo(&self, access_token: &str, now: i64) -> Result<UserInfo, OAuthError> {
+        let claims = self.verify_access_claims(access_token, now)?;
+        let sub = claims
             .get("sub")
             .and_then(|v| v.as_str())
             .ok_or(OAuthError::InvalidToken)?
             .to_owned();
-        let name = verified
-            .claims
-            .get("name")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned);
-        let email = verified
-            .claims
+        let name = claims.get("name").and_then(|v| v.as_str()).map(str::to_owned);
+        let email = claims
             .get("email")
             .and_then(|v| v.as_str())
             .map(str::to_owned);
         Ok(UserInfo { sub, name, email })
+    }
+
+    /// RFC 7009 revoke. Unknown tokens succeed (caller maps to HTTP 200).
+    pub fn revoke(
+        &self,
+        token: &str,
+        hint: TokenTypeHint,
+        client_id: &str,
+        now: i64,
+    ) -> Result<(), OAuthError> {
+        let _ = self.clients.get(client_id)?;
+        if token.is_empty() {
+            return Ok(());
+        }
+
+        let try_refresh = matches!(hint, TokenTypeHint::RefreshToken | TokenTypeHint::None);
+        let try_access = matches!(hint, TokenTypeHint::AccessToken | TokenTypeHint::None);
+
+        if try_refresh {
+            let mut store = self.refresh.lock().map_err(|_| OAuthError::ServerError)?;
+            if let Some(rec) = store.get_active(token).cloned() {
+                if rec.client_id == client_id {
+                    store.revoke_family(&rec.family_id);
+                    return Ok(());
+                }
+            }
+        }
+
+        if try_access {
+            if let Ok(claims) = self.verify_access_claims(token, now) {
+                let client_ok = claims
+                    .get("client_id")
+                    .and_then(|v| v.as_str())
+                    == Some(client_id);
+                if client_ok {
+                    if let (Some(jti), Some(exp)) = (
+                        claims.get("jti").and_then(|v| v.as_str()),
+                        claims.get("exp").and_then(|v| v.as_i64()),
+                    ) {
+                        let mut denylist =
+                            self.denylist.lock().map_err(|_| OAuthError::ServerError)?;
+                        denylist.revoke(jti.to_owned(), exp);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// RFC 7662 introspection (no client auth in this demo).
+    pub fn introspect(
+        &self,
+        token: &str,
+        hint: TokenTypeHint,
+        now: i64,
+    ) -> Result<Introspection, OAuthError> {
+        if token.is_empty() {
+            return Ok(Introspection::inactive());
+        }
+
+        let try_refresh = matches!(hint, TokenTypeHint::RefreshToken | TokenTypeHint::None);
+        let try_access = matches!(hint, TokenTypeHint::AccessToken | TokenTypeHint::None);
+
+        if try_refresh {
+            let store = self.refresh.lock().map_err(|_| OAuthError::ServerError)?;
+            if let Some(rec) = store.get_active(token) {
+                if now < rec.expires_at {
+                    return Ok(Introspection {
+                        active: true,
+                        client_id: Some(rec.client_id.clone()),
+                        sub: Some(rec.subject.clone()),
+                        scope: rec.scope.clone(),
+                        exp: Some(rec.expires_at),
+                        iat: None,
+                        token_type: Some("refresh_token"),
+                    });
+                }
+            }
+            if matches!(hint, TokenTypeHint::RefreshToken) {
+                return Ok(Introspection::inactive());
+            }
+        }
+
+        if try_access {
+            match self.verify_access_claims(token, now) {
+                Ok(claims) => {
+                    return Ok(Introspection {
+                        active: true,
+                        client_id: claims
+                            .get("client_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned),
+                        sub: claims.get("sub").and_then(|v| v.as_str()).map(str::to_owned),
+                        scope: claims
+                            .get("scope")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned),
+                        exp: claims.get("exp").and_then(|v| v.as_i64()),
+                        iat: claims.get("iat").and_then(|v| v.as_i64()),
+                        token_type: Some("Bearer"),
+                    });
+                }
+                Err(_) => return Ok(Introspection::inactive()),
+            }
+        }
+
+        Ok(Introspection::inactive())
     }
 }
 
@@ -381,6 +647,7 @@ mod tests {
                     redirect_uri: "https://app.example/cb".into(),
                     client_id: "spa".into(),
                     code_verifier: verifier,
+                    refresh_token: String::new(),
                 },
                 1_001,
             )
@@ -388,6 +655,7 @@ mod tests {
         assert_eq!(token.token_type, "Bearer");
         assert_eq!(token.expires_in, DEFAULT_ACCESS_TOKEN_TTL_SECS);
         assert!(token.id_token.is_none());
+        assert!(token.refresh_token.is_some());
 
         let jwks = Jwks::parse(srv.jwks_document().as_bytes()).unwrap();
         let verified = verify::verify(
@@ -443,11 +711,13 @@ mod tests {
                     redirect_uri: "https://app.example/cb".into(),
                     client_id: "spa".into(),
                     code_verifier: verifier,
+                    refresh_token: String::new(),
                 },
                 1_001,
             )
             .unwrap();
         let id_token = token.id_token.expect("id_token");
+        assert!(token.refresh_token.is_some());
         let expected_hash = id_token::at_hash_eddsa(&token.access_token);
 
         let jwks = Jwks::parse(srv.jwks_document().as_bytes()).unwrap();
@@ -511,10 +781,65 @@ mod tests {
             redirect_uri: "https://app.example/cb".into(),
             client_id: "spa".into(),
             code_verifier: verifier,
+            refresh_token: String::new(),
         };
         srv.exchange_token(&req, 1_001).unwrap();
         assert!(matches!(
             srv.exchange_token(&req, 1_002),
+            Err(OAuthError::InvalidGrant)
+        ));
+    }
+
+    #[test]
+    fn refresh_rotates_and_reuse_is_invalid_grant() {
+        let srv = server();
+        let verifier = "a".repeat(43);
+        let mut p = pending(&srv);
+        p.code_challenge = pkce::challenge_s256(&verifier).unwrap();
+        let issued = srv
+            .finish_authorize(p, &LoginSubject::new("alice"), 1_000)
+            .unwrap();
+        let first = srv
+            .exchange_token(
+                &TokenRequest {
+                    grant_type: "authorization_code".into(),
+                    code: issued.code,
+                    redirect_uri: "https://app.example/cb".into(),
+                    client_id: "spa".into(),
+                    code_verifier: verifier,
+                    refresh_token: String::new(),
+                },
+                1_001,
+            )
+            .unwrap();
+        let rt = first.refresh_token.expect("refresh");
+        let second = srv
+            .exchange_token(
+                &TokenRequest {
+                    grant_type: "refresh_token".into(),
+                    code: String::new(),
+                    redirect_uri: String::new(),
+                    client_id: "spa".into(),
+                    code_verifier: String::new(),
+                    refresh_token: rt.clone(),
+                },
+                1_002,
+            )
+            .unwrap();
+        assert!(second.refresh_token.is_some());
+        assert!(second.id_token.is_none());
+        assert!(matches!(
+            srv.exchange_token(
+                &TokenRequest {
+                    grant_type: "refresh_token".into(),
+                    code: String::new(),
+                    redirect_uri: String::new(),
+                    client_id: "spa".into(),
+                    code_verifier: String::new(),
+                    refresh_token: rt,
+                },
+                1_003,
+            ),
             Err(OAuthError::InvalidGrant)
         ));
     }
@@ -551,8 +876,233 @@ mod tests {
                     redirect_uri: "https://app.example/cb".into(),
                     client_id: "spa".into(),
                     code_verifier: "b".repeat(43),
+                    refresh_token: String::new(),
                 },
                 1_001,
+            ),
+            Err(OAuthError::InvalidGrant)
+        ));
+    }
+
+    #[test]
+    fn revoke_access_blocks_userinfo_and_introspect() {
+        let srv = server();
+        let verifier = "a".repeat(43);
+        let mut p = pending(&srv);
+        p.code_challenge = pkce::challenge_s256(&verifier).unwrap();
+        let issued = srv
+            .finish_authorize(p, &LoginSubject::new("alice"), 1_000)
+            .unwrap();
+        let tok = srv
+            .exchange_token(
+                &TokenRequest {
+                    grant_type: "authorization_code".into(),
+                    code: issued.code,
+                    redirect_uri: "https://app.example/cb".into(),
+                    client_id: "spa".into(),
+                    code_verifier: verifier,
+                    refresh_token: String::new(),
+                },
+                1_001,
+            )
+            .unwrap();
+        assert!(srv
+            .introspect(&tok.access_token, TokenTypeHint::AccessToken, 1_001)
+            .unwrap()
+            .active);
+        srv.revoke(
+            &tok.access_token,
+            TokenTypeHint::AccessToken,
+            "spa",
+            1_001,
+        )
+        .unwrap();
+        assert!(!srv
+            .introspect(&tok.access_token, TokenTypeHint::AccessToken, 1_001)
+            .unwrap()
+            .active);
+        assert!(matches!(
+            srv.userinfo(&tok.access_token, 1_001),
+            Err(OAuthError::InvalidToken)
+        ));
+    }
+
+    #[test]
+    fn rotate_signing_key_keeps_old_verifiable() {
+        let srv = server();
+        let verifier = "a".repeat(43);
+        let mut p = pending(&srv);
+        p.code_challenge = pkce::challenge_s256(&verifier).unwrap();
+        let issued = srv
+            .finish_authorize(p, &LoginSubject::new("alice"), 1_000)
+            .unwrap();
+        let first = srv
+            .exchange_token(
+                &TokenRequest {
+                    grant_type: "authorization_code".into(),
+                    code: issued.code,
+                    redirect_uri: "https://app.example/cb".into(),
+                    client_id: "spa".into(),
+                    code_verifier: verifier,
+                    refresh_token: String::new(),
+                },
+                1_001,
+            )
+            .unwrap();
+        srv.rotate_signing_key(1_002).unwrap();
+        let jwks = Jwks::parse(srv.jwks_document_at(1_002).as_bytes()).unwrap();
+        verify::verify(
+            first.access_token.as_bytes(),
+            &jwks,
+            &Policy {
+                algorithms: vec![Alg::EdDSA],
+                issuer: Some("https://auth.example".into()),
+                audience: Some("api".into()),
+                now: 1_002,
+                leeway: 0,
+                typ: Some("at+jwt".into()),
+                max_token_bytes: 8192,
+            },
+        )
+        .expect("old token verifies after rotate");
+
+        let verifier2 = "b".repeat(43);
+        let mut p2 = pending(&srv);
+        p2.code_challenge = pkce::challenge_s256(&verifier2).unwrap();
+        let issued2 = srv
+            .finish_authorize(p2, &LoginSubject::new("bob"), 1_003)
+            .unwrap();
+        let second = srv
+            .exchange_token(
+                &TokenRequest {
+                    grant_type: "authorization_code".into(),
+                    code: issued2.code,
+                    redirect_uri: "https://app.example/cb".into(),
+                    client_id: "spa".into(),
+                    code_verifier: verifier2,
+                    refresh_token: String::new(),
+                },
+                1_004,
+            )
+            .unwrap();
+        verify::verify(
+            second.access_token.as_bytes(),
+            &jwks,
+            &Policy {
+                algorithms: vec![Alg::EdDSA],
+                issuer: Some("https://auth.example".into()),
+                audience: Some("api".into()),
+                now: 1_004,
+                leeway: 0,
+                typ: Some("at+jwt".into()),
+                max_token_bytes: 8192,
+            },
+        )
+        .expect("new token verifies");
+
+        // After grace, old key dropped: use a server with short grace.
+        let mut cfg = ServerConfig::new("https://auth.example", "api");
+        cfg.verify_grace_secs = 10;
+        let key = generate_signing_key(Alg::EdDSA).unwrap();
+        let short = AuthorizationServer::new(
+            cfg,
+            vec![Client {
+                client_id: "spa".into(),
+                redirect_uris: vec!["https://app.example/cb".into()],
+            }],
+            key,
+        );
+        let v = "c".repeat(43);
+        let mut p3 = short
+            .begin_authorize(&AuthorizeRequest {
+                response_type: "code".into(),
+                client_id: "spa".into(),
+                redirect_uri: "https://app.example/cb".into(),
+                code_challenge: pkce::challenge_s256(&v).unwrap(),
+                code_challenge_method: "S256".into(),
+                state: None,
+                scope: Some("read".into()),
+                nonce: None,
+            })
+            .unwrap();
+        p3.code_challenge = pkce::challenge_s256(&v).unwrap();
+        let issued3 = short
+            .finish_authorize(p3, &LoginSubject::new("alice"), 2_000)
+            .unwrap();
+        let old = short
+            .exchange_token(
+                &TokenRequest {
+                    grant_type: "authorization_code".into(),
+                    code: issued3.code,
+                    redirect_uri: "https://app.example/cb".into(),
+                    client_id: "spa".into(),
+                    code_verifier: v,
+                    refresh_token: String::new(),
+                },
+                2_001,
+            )
+            .unwrap();
+        short.rotate_signing_key(2_002).unwrap();
+        let jwks_late = Jwks::parse(short.jwks_document_at(2_020).as_bytes()).unwrap();
+        assert!(
+            verify::verify(
+                old.access_token.as_bytes(),
+                &jwks_late,
+                &Policy {
+                    algorithms: vec![Alg::EdDSA],
+                    issuer: Some("https://auth.example".into()),
+                    audience: Some("api".into()),
+                    now: 2_020,
+                    leeway: 0,
+                    typ: Some("at+jwt".into()),
+                    max_token_bytes: 8192,
+                },
+            )
+            .is_err(),
+            "old key pruned from JWKS after grace"
+        );
+    }
+
+    #[test]
+    fn revoke_refresh_kills_family() {
+        let srv = server();
+        let verifier = "a".repeat(43);
+        let mut p = pending(&srv);
+        p.code_challenge = pkce::challenge_s256(&verifier).unwrap();
+        let issued = srv
+            .finish_authorize(p, &LoginSubject::new("alice"), 1_000)
+            .unwrap();
+        let tok = srv
+            .exchange_token(
+                &TokenRequest {
+                    grant_type: "authorization_code".into(),
+                    code: issued.code,
+                    redirect_uri: "https://app.example/cb".into(),
+                    client_id: "spa".into(),
+                    code_verifier: verifier,
+                    refresh_token: String::new(),
+                },
+                1_001,
+            )
+            .unwrap();
+        let rt = tok.refresh_token.unwrap();
+        srv.revoke(&rt, TokenTypeHint::RefreshToken, "spa", 1_001)
+            .unwrap();
+        assert!(!srv
+            .introspect(&rt, TokenTypeHint::RefreshToken, 1_001)
+            .unwrap()
+            .active);
+        assert!(matches!(
+            srv.exchange_token(
+                &TokenRequest {
+                    grant_type: "refresh_token".into(),
+                    code: String::new(),
+                    redirect_uri: String::new(),
+                    client_id: "spa".into(),
+                    code_verifier: String::new(),
+                    refresh_token: rt,
+                },
+                1_002,
             ),
             Err(OAuthError::InvalidGrant)
         ));

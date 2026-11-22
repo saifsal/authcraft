@@ -21,9 +21,11 @@ use crate::par::{ParRecord, ParStore, DEFAULT_PAR_TTL_SECS};
 use crate::pkce::{self, require_s256_method};
 use crate::refresh::{RefreshStore, DEFAULT_REFRESH_TOKEN_TTL_SECS};
 use crate::token::{self, TokenClaims, DEFAULT_ACCESS_TOKEN_TTL_SECS};
+use crate::scim::{self, ScimUser};
 use crate::totp;
 use crate::users::{AuthnError, UserRecord, UserStore};
 use crate::webauthn_mfa::WebauthnMfa;
+use uuid::Uuid;
 use webauthn_rs::prelude::{
     CreationChallengeResponse, PublicKeyCredential, RegisterPublicKeyCredential,
     RequestChallengeResponse,
@@ -39,11 +41,16 @@ pub struct ServerConfig {
     pub refresh_token_ttl_secs: i64,
     pub verify_grace_secs: i64,
     pub par_ttl_secs: i64,
-    /// WebAuthn RP ID (e.g. `127.0.0.1`).
+    /// WebAuthn RP ID (e.g. `localhost`).
     pub rp_id: String,
-    /// WebAuthn RP origin (e.g. `http://127.0.0.1:8089`).
+    /// WebAuthn RP origin (e.g. `http://localhost:8089`).
     pub rp_origin: String,
+    /// Bearer token for `/admin` and SCIM (ADR 0011). Empty disables admin.
+    pub admin_token: String,
 }
+
+/// Published demo admin bearer token (educational only).
+pub const DEMO_ADMIN_TOKEN: &str = "authcraft-admin-token";
 
 impl ServerConfig {
     pub fn new(issuer: impl Into<String>, audience: impl Into<String>) -> Self {
@@ -63,6 +70,7 @@ impl ServerConfig {
             par_ttl_secs: DEFAULT_PAR_TTL_SECS,
             rp_id,
             rp_origin,
+            admin_token: String::new(),
         }
     }
 }
@@ -79,6 +87,22 @@ pub struct ParSuccess {
 pub struct TotpEnrollment {
     pub secret_b32: String,
     pub otpauth_uri: String,
+}
+
+/// RFC 7591 dynamic client registration request (public clients only).
+#[derive(Debug, Clone)]
+pub struct DynamicClientRequest {
+    pub redirect_uris: Vec<String>,
+    pub client_name: Option<String>,
+    pub token_endpoint_auth_method: Option<String>,
+}
+
+/// RFC 7591 registration response fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicClientSuccess {
+    pub client_id: String,
+    pub redirect_uris: Vec<String>,
+    pub client_name: Option<String>,
 }
 
 /// Validated authorize request awaiting resource-owner authentication.
@@ -206,10 +230,49 @@ impl TokenTypeHint {
     }
 }
 
+/// Admin / control-plane errors (ADR 0011).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminError {
+    Unauthorized,
+    NotFound,
+    Conflict,
+    InvalidRequest,
+}
+
+impl AdminError {
+    pub fn code(self) -> &'static str {
+        match self {
+            AdminError::Unauthorized => "unauthorized",
+            AdminError::NotFound => "not_found",
+            AdminError::Conflict => "conflict",
+            AdminError::InvalidRequest => "invalid_request",
+        }
+    }
+}
+
+impl std::fmt::Display for AdminError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::error::Error for AdminError {}
+
+/// Public user summary for admin listing (no secrets).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserSummary {
+    pub username: String,
+    pub subject: String,
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub totp_enrolled: bool,
+    pub webauthn_enrolled: bool,
+}
+
 /// In-memory authorization server.
 pub struct AuthorizationServer {
     pub config: ServerConfig,
-    pub clients: ClientRegistry,
+    clients: Mutex<ClientRegistry>,
     codes: Mutex<CodeStore>,
     refresh: Mutex<RefreshStore>,
     denylist: Mutex<JtiDenylist>,
@@ -227,7 +290,7 @@ impl AuthorizationServer {
             .expect("webauthn rp configuration");
         Self {
             config,
-            clients: ClientRegistry::new(clients),
+            clients: Mutex::new(ClientRegistry::new(clients)),
             codes: Mutex::new(CodeStore::new()),
             refresh: Mutex::new(RefreshStore::new()),
             denylist: Mutex::new(JtiDenylist::new()),
@@ -237,6 +300,171 @@ impl AuthorizationServer {
             users: Mutex::new(UserStore::new()),
             webauthn,
         }
+    }
+
+    fn require_admin(&self, token: Option<&str>) -> Result<(), AdminError> {
+        let expected = self.config.admin_token.as_str();
+        if expected.is_empty() {
+            return Err(AdminError::Unauthorized);
+        }
+        match token {
+            Some(t) if t == expected => Ok(()),
+            _ => Err(AdminError::Unauthorized),
+        }
+    }
+
+    fn lookup_client(&self, client_id: &str) -> Result<Client, OAuthError> {
+        self.clients
+            .lock()
+            .expect("clients lock")
+            .get(client_id)
+            .cloned()
+    }
+
+    /// List registered clients (admin).
+    pub fn list_clients(&self, admin_token: Option<&str>) -> Result<Vec<Client>, AdminError> {
+        self.require_admin(admin_token)?;
+        Ok(self.clients.lock().expect("clients lock").list().to_vec())
+    }
+
+    /// Create a public client (admin).
+    pub fn create_client(
+        &self,
+        admin_token: Option<&str>,
+        client: Client,
+    ) -> Result<Client, AdminError> {
+        self.require_admin(admin_token)?;
+        if client.client_id.trim().is_empty() || client.redirect_uris.is_empty() {
+            return Err(AdminError::InvalidRequest);
+        }
+        let mut reg = self.clients.lock().expect("clients lock");
+        if !reg.insert(client.clone()) {
+            return Err(AdminError::Conflict);
+        }
+        Ok(client)
+    }
+
+    /// Delete a client by id (admin).
+    pub fn delete_client(
+        &self,
+        admin_token: Option<&str>,
+        client_id: &str,
+    ) -> Result<(), AdminError> {
+        self.require_admin(admin_token)?;
+        if self.clients.lock().expect("clients lock").remove(client_id) {
+            Ok(())
+        } else {
+            Err(AdminError::NotFound)
+        }
+    }
+
+    /// List users without password material (admin).
+    pub fn list_users(&self, admin_token: Option<&str>) -> Result<Vec<UserSummary>, AdminError> {
+        self.require_admin(admin_token)?;
+        let users = self.users.lock().expect("users lock");
+        Ok(users
+            .iter()
+            .map(|(username, u)| UserSummary {
+                username: username.clone(),
+                subject: u.subject.clone(),
+                name: u.name.clone(),
+                email: u.email.clone(),
+                totp_enrolled: u.totp_secret.is_some(),
+                webauthn_enrolled: u.webauthn_enrolled(),
+            })
+            .collect())
+    }
+
+    /// SCIM create User (admin).
+    pub fn scim_create_user(
+        &self,
+        admin_token: Option<&str>,
+        body: &[u8],
+    ) -> Result<ScimUser, AdminError> {
+        self.require_admin(admin_token)?;
+        let input = scim::parse_user_json(body)?;
+        let record = scim::build_user_record(&input, None)?;
+        let mut users = self.users.lock().expect("users lock");
+        if users.get(&input.user_name).is_some() {
+            return Err(AdminError::Conflict);
+        }
+        let scim_user = ScimUser::from_record(&input.user_name, &record);
+        users.insert(input.user_name, record);
+        Ok(scim_user)
+    }
+
+    pub fn scim_get_user(
+        &self,
+        admin_token: Option<&str>,
+        id: &str,
+    ) -> Result<ScimUser, AdminError> {
+        self.require_admin(admin_token)?;
+        let uuid = Uuid::parse_str(id).map_err(|_| AdminError::NotFound)?;
+        let users = self.users.lock().expect("users lock");
+        let (name, record) = users.get_by_handle(uuid).ok_or(AdminError::NotFound)?;
+        Ok(ScimUser::from_record(name, record))
+    }
+
+    pub fn scim_list_users(
+        &self,
+        admin_token: Option<&str>,
+        filter: Option<&str>,
+    ) -> Result<Vec<ScimUser>, AdminError> {
+        self.require_admin(admin_token)?;
+        let only = scim::parse_username_filter(filter)?;
+        let users = self.users.lock().expect("users lock");
+        let mut out = Vec::new();
+        for (name, record) in users.iter() {
+            if let Some(ref want) = only {
+                if name != want {
+                    continue;
+                }
+            }
+            out.push(ScimUser::from_record(name, record));
+        }
+        Ok(out)
+    }
+
+    pub fn scim_replace_user(
+        &self,
+        admin_token: Option<&str>,
+        id: &str,
+        body: &[u8],
+    ) -> Result<ScimUser, AdminError> {
+        self.require_admin(admin_token)?;
+        let uuid = Uuid::parse_str(id).map_err(|_| AdminError::NotFound)?;
+        let input = scim::parse_user_json(body)?;
+        let mut users = self.users.lock().expect("users lock");
+        let (old_name, existing) = {
+            let (n, r) = users.get_by_handle(uuid).ok_or(AdminError::NotFound)?;
+            (n.to_owned(), r.clone())
+        };
+        if input.user_name != old_name && users.get(&input.user_name).is_some() {
+            return Err(AdminError::Conflict);
+        }
+        let record = scim::build_user_record(&input, Some(&existing))?;
+        let scim_user = ScimUser::from_record(&input.user_name, &record);
+        if input.user_name != old_name {
+            users.remove(&old_name);
+        }
+        users.insert(input.user_name, record);
+        Ok(scim_user)
+    }
+
+    pub fn scim_delete_user(
+        &self,
+        admin_token: Option<&str>,
+        id: &str,
+    ) -> Result<(), AdminError> {
+        self.require_admin(admin_token)?;
+        let uuid = Uuid::parse_str(id).map_err(|_| AdminError::NotFound)?;
+        let mut users = self.users.lock().expect("users lock");
+        let name = users
+            .username_for_handle(uuid)
+            .ok_or(AdminError::NotFound)?
+            .to_owned();
+        users.remove(&name);
+        Ok(())
     }
 
     /// Insert or replace a user account (ADR 0010).
@@ -427,8 +655,39 @@ impl AuthorizationServer {
     pub fn openid_configuration(&self) -> String {
         let iss = token::json_escape(&self.config.issuer);
         format!(
-            r#"{{"issuer":"{iss}","authorization_endpoint":"{iss}/authorize","token_endpoint":"{iss}/token","userinfo_endpoint":"{iss}/userinfo","revocation_endpoint":"{iss}/revoke","introspection_endpoint":"{iss}/introspect","pushed_authorization_request_endpoint":"{iss}/par","require_pushed_authorization_requests":false,"dpop_signing_alg_values_supported":["EdDSA"],"jwks_uri":"{iss}/.well-known/jwks.json","response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["EdDSA"],"code_challenge_methods_supported":["S256"],"scopes_supported":["openid","profile","email"]}}"#
+            r#"{{"issuer":"{iss}","authorization_endpoint":"{iss}/authorize","token_endpoint":"{iss}/token","userinfo_endpoint":"{iss}/userinfo","revocation_endpoint":"{iss}/revoke","introspection_endpoint":"{iss}/introspect","registration_endpoint":"{iss}/register","pushed_authorization_request_endpoint":"{iss}/par","require_pushed_authorization_requests":false,"dpop_signing_alg_values_supported":["EdDSA"],"jwks_uri":"{iss}/.well-known/jwks.json","response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["EdDSA"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none"],"scopes_supported":["openid","profile","email"]}}"#
         )
+    }
+
+    /// RFC 7591 dynamic registration for public clients (ADR 0011 B2).
+    pub fn register_client(
+        &self,
+        req: &DynamicClientRequest,
+    ) -> Result<DynamicClientSuccess, OAuthError> {
+        if req.redirect_uris.is_empty()
+            || req.redirect_uris.iter().any(|u| u.trim().is_empty())
+        {
+            return Err(OAuthError::InvalidRequest);
+        }
+        if let Some(method) = &req.token_endpoint_auth_method {
+            if method != "none" {
+                return Err(OAuthError::InvalidRequest);
+            }
+        }
+        let client_id = Self::new_jti().map_err(|_| OAuthError::ServerError)?;
+        let client = Client {
+            client_id: client_id.clone(),
+            redirect_uris: req.redirect_uris.clone(),
+            client_name: req.client_name.clone(),
+        };
+        if !self.clients.lock().expect("clients lock").insert(client) {
+            return Err(OAuthError::ServerError);
+        }
+        Ok(DynamicClientSuccess {
+            client_id,
+            redirect_uris: req.redirect_uris.clone(),
+            client_name: req.client_name.clone(),
+        })
     }
 
     fn verify_access_claims(
@@ -591,7 +850,7 @@ impl AuthorizationServer {
         if req.code_challenge.is_empty() {
             return Err(OAuthError::InvalidRequest);
         }
-        let client = self.clients.get(&req.client_id)?;
+        let client = self.lookup_client(&req.client_id)?;
         if !client.allows_redirect(&req.redirect_uri) {
             return Err(OAuthError::InvalidRequest);
         }
@@ -674,7 +933,7 @@ impl AuthorizationServer {
         dpop_proof: Option<&str>,
         token_htu: &str,
     ) -> Result<TokenSuccess, OAuthError> {
-        self.clients.get(&req.client_id)?;
+        self.lookup_client(&req.client_id)?;
 
         let mut store = self.codes.lock().map_err(|_| OAuthError::ServerError)?;
         let record = store.redeem(&req.code, now)?;
@@ -749,7 +1008,7 @@ impl AuthorizationServer {
         dpop_proof: Option<&str>,
         token_htu: &str,
     ) -> Result<TokenSuccess, OAuthError> {
-        self.clients.get(&req.client_id)?;
+        self.lookup_client(&req.client_id)?;
         if req.refresh_token.is_empty() {
             return Err(OAuthError::InvalidRequest);
         }
@@ -828,7 +1087,7 @@ impl AuthorizationServer {
         client_id: &str,
         now: i64,
     ) -> Result<(), OAuthError> {
-        let _ = self.clients.get(client_id)?;
+        let _ = self.lookup_client(client_id)?;
         if token.is_empty() {
             return Ok(());
         }
@@ -937,10 +1196,7 @@ mod tests {
         let key = generate_signing_key(Alg::EdDSA).unwrap();
         AuthorizationServer::new(
             ServerConfig::new("https://auth.example", "api"),
-            vec![Client {
-                client_id: "spa".into(),
-                redirect_uris: vec!["https://app.example/cb".into()],
-            }],
+            vec![Client::new("spa", vec!["https://app.example/cb".into()])],
             key,
         )
     }
@@ -1392,10 +1648,7 @@ mod tests {
         let key = generate_signing_key(Alg::EdDSA).unwrap();
         let short = AuthorizationServer::new(
             cfg,
-            vec![Client {
-                client_id: "spa".into(),
-                redirect_uris: vec!["https://app.example/cb".into()],
-            }],
+            vec![Client::new("spa", vec!["https://app.example/cb".into()])],
             key,
         );
         let v = "c".repeat(43);

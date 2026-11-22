@@ -14,6 +14,7 @@ pub mod keyring;
 pub mod par;
 pub mod pkce;
 pub mod refresh;
+pub mod scim;
 pub mod server;
 pub mod token;
 pub mod totp;
@@ -24,8 +25,9 @@ pub use client::{Client, ClientRegistry};
 pub use error::OAuthError;
 pub use id_token::{at_hash_eddsa, scope_has_openid};
 pub use server::{
-    AuthorizationServer, AuthorizationSuccess, AuthorizeRequest, Introspection, LoginSubject,
-    ParSuccess, PendingAuthorization, ServerConfig, TokenRequest, TokenSuccess, TokenTypeHint,
-    TotpEnrollment, UserInfo,
+    AdminError, AuthorizationServer, AuthorizationSuccess, AuthorizeRequest, DynamicClientRequest,
+    DynamicClientSuccess, Introspection, LoginSubject, ParSuccess, PendingAuthorization,
+    ServerConfig, TokenRequest, TokenSuccess, TokenTypeHint, TotpEnrollment, UserInfo, UserSummary,
+    DEMO_ADMIN_TOKEN,
 };
 pub use users::{hash_password, AuthnError, UserRecord, UserStore, DEMO_ALICE_PASSWORD};

@@ -41,6 +41,8 @@ pub struct ServerConfig {
     pub refresh_token_ttl_secs: i64,
     pub verify_grace_secs: i64,
     pub par_ttl_secs: i64,
+    /// When true, `/authorize` requires `request_uri` from PAR (RFC 9126).
+    pub require_par: bool,
     /// WebAuthn RP ID (e.g. `localhost`).
     pub rp_id: String,
     /// WebAuthn RP origin (e.g. `http://localhost:8089`).
@@ -68,6 +70,7 @@ impl ServerConfig {
             refresh_token_ttl_secs: DEFAULT_REFRESH_TOKEN_TTL_SECS,
             verify_grace_secs: DEFAULT_VERIFY_GRACE_SECS,
             par_ttl_secs: DEFAULT_PAR_TTL_SECS,
+            require_par: false,
             rp_id,
             rp_origin,
             admin_token: String::new(),
@@ -140,6 +143,8 @@ pub struct AuthorizationSuccess {
     pub redirect_uri: String,
     pub code: String,
     pub state: Option<String>,
+    /// RFC 9207 issuer identifier (mix-up mitigation).
+    pub iss: String,
 }
 
 /// Token endpoint success body fields.
@@ -150,6 +155,8 @@ pub struct TokenSuccess {
     pub expires_in: i64,
     pub id_token: Option<String>,
     pub refresh_token: Option<String>,
+    /// Next `DPoP-Nonce` value when this response used DPoP (RFC 9449).
+    pub dpop_nonce: Option<String>,
 }
 
 /// Authorize query parameters (already decoded by the HTTP layer).
@@ -279,6 +286,8 @@ pub struct AuthorizationServer {
     keys: Mutex<Keyring>,
     par: Mutex<ParStore>,
     dpop_jtis: Mutex<DpopJtiCache>,
+    /// Current AS-issued DPoP nonce (RFC 9449).
+    dpop_nonce: Mutex<String>,
     users: Mutex<UserStore>,
     webauthn: WebauthnMfa,
 }
@@ -297,9 +306,29 @@ impl AuthorizationServer {
             keys: Mutex::new(Keyring::from_signing_key(signing, grace)),
             par: Mutex::new(ParStore::new()),
             dpop_jtis: Mutex::new(DpopJtiCache::new()),
+            dpop_nonce: Mutex::new(String::new()),
             users: Mutex::new(UserStore::new()),
             webauthn,
         }
+    }
+
+    /// Current `DPoP-Nonce` value for challenge responses (creates one if empty).
+    pub fn dpop_nonce(&self) -> Result<String, OAuthError> {
+        self.ensure_dpop_nonce()
+    }
+
+    fn ensure_dpop_nonce(&self) -> Result<String, OAuthError> {
+        let mut slot = self.dpop_nonce.lock().map_err(|_| OAuthError::ServerError)?;
+        if slot.is_empty() {
+            *slot = Self::new_jti()?;
+        }
+        Ok(slot.clone())
+    }
+
+    fn rotate_dpop_nonce(&self) -> Result<String, OAuthError> {
+        let mut slot = self.dpop_nonce.lock().map_err(|_| OAuthError::ServerError)?;
+        *slot = Self::new_jti()?;
+        Ok(slot.clone())
     }
 
     fn require_admin(&self, token: Option<&str>) -> Result<(), AdminError> {
@@ -655,7 +684,12 @@ impl AuthorizationServer {
     pub fn openid_configuration(&self) -> String {
         let iss = token::json_escape(&self.config.issuer);
         format!(
-            r#"{{"issuer":"{iss}","authorization_endpoint":"{iss}/authorize","token_endpoint":"{iss}/token","userinfo_endpoint":"{iss}/userinfo","revocation_endpoint":"{iss}/revoke","introspection_endpoint":"{iss}/introspect","registration_endpoint":"{iss}/register","pushed_authorization_request_endpoint":"{iss}/par","require_pushed_authorization_requests":false,"dpop_signing_alg_values_supported":["EdDSA"],"jwks_uri":"{iss}/.well-known/jwks.json","response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["EdDSA"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none"],"scopes_supported":["openid","profile","email"]}}"#
+            r#"{{"issuer":"{iss}","authorization_endpoint":"{iss}/authorize","token_endpoint":"{iss}/token","userinfo_endpoint":"{iss}/userinfo","revocation_endpoint":"{iss}/revoke","introspection_endpoint":"{iss}/introspect","registration_endpoint":"{iss}/register","pushed_authorization_request_endpoint":"{iss}/par","require_pushed_authorization_requests":{require_par},"authorization_response_iss_parameter_supported":true,"dpop_signing_alg_values_supported":["EdDSA"],"jwks_uri":"{iss}/.well-known/jwks.json","response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["EdDSA"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none"],"scopes_supported":["openid","profile","email"]}}"#,
+            require_par = if self.config.require_par {
+                "true"
+            } else {
+                "false"
+            },
         )
     }
 
@@ -769,13 +803,17 @@ impl AuthorizationServer {
         dpop_proof: Option<&str>,
         htu: &str,
         now: i64,
-    ) -> Result<Option<String>, OAuthError> {
+    ) -> Result<(Option<String>, Option<String>), OAuthError> {
         let Some(proof) = dpop_proof.filter(|p| !p.is_empty()) else {
-            return Ok(None);
+            return Ok((None, None));
         };
+        let expected = self.ensure_dpop_nonce()?;
         let mut cache = self.dpop_jtis.lock().map_err(|_| OAuthError::ServerError)?;
-        let verified = dpop::verify_proof(proof, "POST", htu, now, &mut cache)?;
-        Ok(Some(verified.jkt))
+        let verified =
+            dpop::verify_proof(proof, "POST", htu, now, &mut cache, Some(&expected))?;
+        drop(cache);
+        let next = self.rotate_dpop_nonce()?;
+        Ok((Some(verified.jkt), Some(next)))
     }
 
     /// Pushes authorize parameters and returns a one-time `request_uri` (ADR 0009).
@@ -835,6 +873,9 @@ impl AuthorizationServer {
                 request_uri: None,
             };
             return self.validate_authorize_params(&expanded);
+        }
+        if self.config.require_par {
+            return Err(OAuthError::InvalidRequest);
         }
         self.validate_authorize_params(req)
     }
@@ -903,6 +944,7 @@ impl AuthorizationServer {
             redirect_uri: pending.redirect_uri,
             code,
             state: pending.state,
+            iss: self.config.issuer.clone(),
         })
     }
 
@@ -935,6 +977,11 @@ impl AuthorizationServer {
     ) -> Result<TokenSuccess, OAuthError> {
         self.lookup_client(&req.client_id)?;
 
+        // DPoP (including nonce challenge) before redeem so `use_dpop_nonce`
+        // does not consume the authorization code.
+        let (jkt, dpop_nonce) = self.resolve_dpop(dpop_proof, token_htu, now)?;
+        let token_type = if jkt.is_some() { "DPoP" } else { "Bearer" };
+
         let mut store = self.codes.lock().map_err(|_| OAuthError::ServerError)?;
         let record = store.redeem(&req.code, now)?;
         drop(store);
@@ -943,9 +990,6 @@ impl AuthorizationServer {
             return Err(OAuthError::InvalidGrant);
         }
         pkce::verify_s256(&req.code_verifier, &record.code_challenge)?;
-
-        let jkt = self.resolve_dpop(dpop_proof, token_htu, now)?;
-        let token_type = if jkt.is_some() { "DPoP" } else { "Bearer" };
 
         let (access_token, exp) = self.mint_access(
             &record.subject,
@@ -990,6 +1034,7 @@ impl AuthorizationServer {
             record.name.clone(),
             record.email.clone(),
             refresh_exp,
+            jkt.clone(),
         )?;
 
         Ok(TokenSuccess {
@@ -998,6 +1043,7 @@ impl AuthorizationServer {
             expires_in: self.config.access_token_ttl_secs,
             id_token,
             refresh_token: Some(refresh_token),
+            dpop_nonce,
         })
     }
 
@@ -1013,13 +1059,28 @@ impl AuthorizationServer {
             return Err(OAuthError::InvalidRequest);
         }
 
+        // Verify DPoP against the bound jkt before rotate so a failed proof
+        // does not consume the presented refresh token.
+        let bound_jkt = {
+            let store = self.refresh.lock().map_err(|_| OAuthError::ServerError)?;
+            store
+                .get_active(&req.refresh_token)
+                .and_then(|r| r.dpop_jkt.clone())
+        };
+        let (jkt, dpop_nonce) = self.resolve_dpop(dpop_proof, token_htu, now)?;
+        if let Some(bound) = bound_jkt.as_deref() {
+            match jkt.as_deref() {
+                Some(presented) if presented == bound => {}
+                _ => return Err(OAuthError::InvalidGrant),
+            }
+        }
+
         let refresh_exp = now.saturating_add(self.config.refresh_token_ttl_secs);
         let mut store = self.refresh.lock().map_err(|_| OAuthError::ServerError)?;
         let (refresh_token, record) =
             store.rotate(&req.refresh_token, &req.client_id, now, refresh_exp)?;
         drop(store);
 
-        let jkt = self.resolve_dpop(dpop_proof, token_htu, now)?;
         let token_type = if jkt.is_some() { "DPoP" } else { "Bearer" };
 
         let (access_token, _) = self.mint_access(
@@ -1038,6 +1099,7 @@ impl AuthorizationServer {
             expires_in: self.config.access_token_ttl_secs,
             id_token: None,
             refresh_token: Some(refresh_token),
+            dpop_nonce,
         })
     }
 
@@ -1058,13 +1120,25 @@ impl AuthorizationServer {
             .and_then(|v| v.as_str())
         {
             let proof = dpop_proof.filter(|p| !p.is_empty()).ok_or(OAuthError::InvalidToken)?;
+            let expected = self.ensure_dpop_nonce()?;
             let mut cache = self.dpop_jtis.lock().map_err(|_| OAuthError::ServerError)?;
-            let verified =
-                dpop::verify_proof(proof, "GET", userinfo_htu, now, &mut cache)
-                    .map_err(|_| OAuthError::InvalidToken)?;
+            let verified = match dpop::verify_proof(
+                proof,
+                "GET",
+                userinfo_htu,
+                now,
+                &mut cache,
+                Some(&expected),
+            ) {
+                Ok(v) => v,
+                Err(OAuthError::UseDpopNonce) => return Err(OAuthError::UseDpopNonce),
+                Err(_) => return Err(OAuthError::InvalidToken),
+            };
             if verified.jkt != jkt {
                 return Err(OAuthError::InvalidToken);
             }
+            drop(cache);
+            let _ = self.rotate_dpop_nonce()?;
         }
         let sub = claims
             .get("sub")
@@ -1507,6 +1581,71 @@ mod tests {
     }
 
     #[test]
+    fn require_par_rejects_front_channel_params() {
+        let key = generate_signing_key(Alg::EdDSA).unwrap();
+        let mut cfg = ServerConfig::new("https://auth.example", "api");
+        cfg.require_par = true;
+        let srv = AuthorizationServer::new(
+            cfg,
+            vec![Client::new("spa", vec!["https://app.example/cb".into()])],
+            key,
+        );
+        assert!(srv
+            .openid_configuration()
+            .contains("\"require_pushed_authorization_requests\":true"));
+        let challenge = pkce::challenge_s256(&"a".repeat(43)).unwrap();
+        assert_eq!(
+            srv.begin_authorize(
+                &AuthorizeRequest {
+                    response_type: "code".into(),
+                    client_id: "spa".into(),
+                    redirect_uri: "https://app.example/cb".into(),
+                    code_challenge: challenge.clone(),
+                    code_challenge_method: "S256".into(),
+                    state: None,
+                    scope: None,
+                    nonce: None,
+                    request_uri: None,
+                },
+                1_000,
+            ),
+            Err(OAuthError::InvalidRequest)
+        );
+        let pushed = srv
+            .push_authorization(
+                &AuthorizeRequest {
+                    response_type: "code".into(),
+                    client_id: "spa".into(),
+                    redirect_uri: "https://app.example/cb".into(),
+                    code_challenge: challenge,
+                    code_challenge_method: "S256".into(),
+                    state: None,
+                    scope: None,
+                    nonce: None,
+                    request_uri: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        assert!(srv
+            .begin_authorize(
+                &AuthorizeRequest {
+                    response_type: String::new(),
+                    client_id: "spa".into(),
+                    redirect_uri: String::new(),
+                    code_challenge: String::new(),
+                    code_challenge_method: String::new(),
+                    state: None,
+                    scope: None,
+                    nonce: None,
+                    request_uri: Some(pushed.request_uri),
+                },
+                1_001,
+            )
+            .is_ok());
+    }
+
+    #[test]
     fn wrong_verifier_is_invalid_grant() {
         let srv = server();
         let mut p = pending(&srv);
@@ -1702,26 +1841,59 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dpop_token_requires_proof_at_userinfo() {
-        use jose::signing::{self, generate_signing_key as gen};
-        let dpop_key = gen(Alg::EdDSA).unwrap();
-        let jkt = dpop_key.public.thumbprint();
-        let x = match &dpop_key.public {
+    fn sign_dpop_proof(
+        key: &SigningKey,
+        htm: &str,
+        htu: &str,
+        iat: i64,
+        jti: &str,
+        nonce: Option<&str>,
+    ) -> String {
+        use jose::signing;
+        let x = match &key.public {
             PublicKey::Ed25519 { x } => b64url::encode(x),
             _ => panic!(),
         };
         let header = format!(
             r#"{{"typ":"dpop+jwt","alg":"EdDSA","jwk":{{"kty":"OKP","crv":"Ed25519","x":"{x}"}}}}"#
         );
-        let payload =
-            r#"{"htm":"POST","htu":"https://auth.example/token","iat":1001,"jti":"dpop-1"}"#;
+        let payload = match nonce {
+            Some(n) => format!(
+                r#"{{"htm":"{htm}","htu":"{htu}","iat":{iat},"jti":"{jti}","nonce":"{n}"}}"#
+            ),
+            None => format!(r#"{{"htm":"{htm}","htu":"{htu}","iat":{iat},"jti":"{jti}"}}"#),
+        };
         let enc_h = b64url::encode(header.as_bytes());
         let enc_p = b64url::encode(payload.as_bytes());
         let input = format!("{enc_h}.{enc_p}");
-        let sig = signing::sign(Alg::EdDSA, &dpop_key.pkcs8, input.as_bytes()).unwrap();
-        let proof = format!("{input}.{}", b64url::encode(&sig));
+        let sig = signing::sign(Alg::EdDSA, &key.pkcs8, input.as_bytes()).unwrap();
+        format!("{input}.{}", b64url::encode(&sig))
+    }
 
+    fn exchange_with_dpop_nonce(
+        srv: &AuthorizationServer,
+        req: &TokenRequest,
+        now: i64,
+        htu: &str,
+        key: &SigningKey,
+        jti: &str,
+    ) -> TokenSuccess {
+        let probe = sign_dpop_proof(key, "POST", htu, now, &format!("{jti}-probe"), None);
+        match srv.exchange_token(req, now, Some(&probe), htu) {
+            Err(OAuthError::UseDpopNonce) => {
+                let n = srv.dpop_nonce().unwrap();
+                let proof = sign_dpop_proof(key, "POST", htu, now, jti, Some(&n));
+                srv.exchange_token(req, now, Some(&proof), htu).unwrap()
+            }
+            Ok(t) => t,
+            Err(e) => panic!("unexpected {e}"),
+        }
+    }
+
+    #[test]
+    fn dpop_token_requires_proof_at_userinfo() {
+        use jose::signing::generate_signing_key as gen;
+        let dpop_key = gen(Alg::EdDSA).unwrap();
         let srv = server();
         let verifier = "a".repeat(43);
         let mut p = pending(&srv);
@@ -1729,22 +1901,23 @@ mod tests {
         let issued = srv
             .finish_authorize(p, &LoginSubject::new("alice"), 1_000)
             .unwrap();
-        let tok = srv
-            .exchange_token(
-                &TokenRequest {
-                    grant_type: "authorization_code".into(),
-                    code: issued.code,
-                    redirect_uri: "https://app.example/cb".into(),
-                    client_id: "spa".into(),
-                    code_verifier: verifier,
-                    refresh_token: String::new(),
-                },
-                1_001,
-                Some(&proof),
-                "https://auth.example/token",
-            )
-            .unwrap();
+        let tok = exchange_with_dpop_nonce(
+            &srv,
+            &TokenRequest {
+                grant_type: "authorization_code".into(),
+                code: issued.code,
+                redirect_uri: "https://app.example/cb".into(),
+                client_id: "spa".into(),
+                code_verifier: verifier,
+                refresh_token: String::new(),
+            },
+            1_001,
+            "https://auth.example/token",
+            &dpop_key,
+            "dpop-1",
+        );
         assert_eq!(tok.token_type, "DPoP");
+        assert!(tok.dpop_nonce.is_some());
         assert!(matches!(
             srv.userinfo(
                 &tok.access_token,
@@ -1755,12 +1928,15 @@ mod tests {
             Err(OAuthError::InvalidToken)
         ));
 
-        let payload2 =
-            r#"{"htm":"GET","htu":"https://auth.example/userinfo","iat":1001,"jti":"dpop-2"}"#;
-        let enc_p2 = b64url::encode(payload2.as_bytes());
-        let input2 = format!("{enc_h}.{enc_p2}");
-        let sig2 = signing::sign(Alg::EdDSA, &dpop_key.pkcs8, input2.as_bytes()).unwrap();
-        let proof2 = format!("{input2}.{}", b64url::encode(&sig2));
+        let ui_nonce = tok.dpop_nonce.clone().unwrap();
+        let proof2 = sign_dpop_proof(
+            &dpop_key,
+            "GET",
+            "https://auth.example/userinfo",
+            1_001,
+            "dpop-2",
+            Some(&ui_nonce),
+        );
         let info = srv
             .userinfo(
                 &tok.access_token,
@@ -1770,7 +1946,52 @@ mod tests {
             )
             .unwrap();
         assert_eq!(info.sub, "alice");
-        let _ = jkt;
+    }
+
+    #[test]
+    fn dpop_bound_refresh_accepts_matching_proof() {
+        use jose::signing::generate_signing_key as gen;
+        let dpop_key = gen(Alg::EdDSA).unwrap();
+        let srv = server();
+        let verifier = "a".repeat(43);
+        let mut p = pending(&srv);
+        p.code_challenge = pkce::challenge_s256(&verifier).unwrap();
+        let issued = srv
+            .finish_authorize(p, &LoginSubject::new("alice"), 1_000)
+            .unwrap();
+        let tok = exchange_with_dpop_nonce(
+            &srv,
+            &TokenRequest {
+                grant_type: "authorization_code".into(),
+                code: issued.code,
+                redirect_uri: "https://app.example/cb".into(),
+                client_id: "spa".into(),
+                code_verifier: verifier,
+                refresh_token: String::new(),
+            },
+            1_001,
+            "https://auth.example/token",
+            &dpop_key,
+            "code-1",
+        );
+        let rt = tok.refresh_token.unwrap();
+        let rotated = exchange_with_dpop_nonce(
+            &srv,
+            &TokenRequest {
+                grant_type: "refresh_token".into(),
+                code: String::new(),
+                redirect_uri: String::new(),
+                client_id: "spa".into(),
+                code_verifier: String::new(),
+                refresh_token: rt,
+            },
+            1_001,
+            "https://auth.example/token",
+            &dpop_key,
+            "rt-ok",
+        );
+        assert_eq!(rotated.token_type, "DPoP");
+        assert!(rotated.refresh_token.is_some());
     }
 
     #[test]

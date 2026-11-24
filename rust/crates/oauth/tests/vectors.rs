@@ -46,6 +46,18 @@ fn admin_vectors_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../testvectors/admin")
 }
 
+fn client_auth_vectors_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../testvectors/client_auth")
+}
+
+fn jar_vectors_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../testvectors/jar")
+}
+
+fn introspect_vectors_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../testvectors/introspect")
+}
+
 fn dcr_vectors_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../testvectors/dcr")
 }
@@ -103,6 +115,37 @@ fn bool_field(v: &Value, name: &str) -> bool {
     }
 }
 
+/// Single-key JWKS document for a generated signing key (`kid` = thumbprint).
+fn jwks_for_key(key: &signing::SigningKey) -> String {
+    let kid = key.public.thumbprint();
+    format!(
+        r#"{{"keys":[{{"kid":"{kid}",{}]}}"#,
+        &key.public.canonical_json()[1..]
+    )
+}
+
+/// RFC 7523 client assertion for `client_id`, valid for 60 s from `now`.
+fn client_assertion_for(
+    key: &signing::SigningKey,
+    client_id: &str,
+    jti: &str,
+    now: i64,
+) -> oauth::ClientAssertion {
+    let kid = key.public.thumbprint();
+    let header = format!(r#"{{"alg":"EdDSA","kid":"{kid}"}}"#);
+    let exp = now + 60;
+    let payload = format!(
+        r#"{{"iss":"{client_id}","sub":"{client_id}","aud":"https://auth.example","jti":"{jti}","exp":{exp}}}"#
+    );
+    oauth::ClientAssertion {
+        client_assertion_type: Some(oauth::CLIENT_ASSERTION_TYPE_JWT_BEARER.into()),
+        client_assertion: Some(
+            signing::sign_compact(Alg::EdDSA, &key.pkcs8, header.as_bytes(), payload.as_bytes())
+                .unwrap(),
+        ),
+    }
+}
+
 fn make_server() -> AuthorizationServer {
     let key = generate_signing_key(Alg::EdDSA).expect("key");
     let mut cfg = ServerConfig::new("https://auth.example", "api");
@@ -150,6 +193,7 @@ fn run_code_flow_vector(path: &Path) {
         scope: optional_string(steps, "scope").map(str::to_owned),
         nonce: optional_string(steps, "nonce").map(str::to_owned),
                 request_uri: None,
+                request: None,
         }, now_auth);
 
     let phase = optional_string(expect, "phase").unwrap_or(if ok { "token" } else { "authorize" });
@@ -181,6 +225,8 @@ fn run_code_flow_vector(path: &Path) {
         client_id: token_client.into(),
         code_verifier: token_verifier.into(),
         refresh_token: String::new(),
+        client_assertion_type: None,
+        client_assertion: None,
     };
 
     let first = srv.exchange_token(&req, now_token, None, "https://auth.example/token");
@@ -340,6 +386,7 @@ fn run_token_lifecycle_vector(path: &Path) {
             scope: optional_string(steps, "scope").map(str::to_owned),
             nonce: None,
                     request_uri: None,
+                    request: None,
         }, now_auth)
         .unwrap_or_else(|e| panic!("{case}: authorize: {e}"));
     let issued = srv
@@ -354,6 +401,8 @@ fn run_token_lifecycle_vector(path: &Path) {
                 client_id: client_id.into(),
                 code_verifier: verifier.into(),
                 refresh_token: String::new(),
+                client_assertion_type: None,
+                client_assertion: None,
             },
             now_token, None, "https://auth.example/token")
         .unwrap_or_else(|e| panic!("{case}: token: {e}"));
@@ -362,23 +411,35 @@ fn run_token_lifecycle_vector(path: &Path) {
         .clone()
         .expect("refresh_token on code exchange");
 
+    // ADR 0016: introspection callers authenticate; `rs` is a resource server.
+    let rs_key = generate_signing_key(Alg::EdDSA).unwrap();
+    srv.create_client(
+        Some(DEMO_ADMIN_TOKEN),
+        Client {
+            resource_server: true,
+            ..Client::private_key_jwt("rs", Vec::new(), jwks_for_key(&rs_key))
+        },
+    )
+    .unwrap_or_else(|e| panic!("{case}: create rs: {e}"));
+    let rs_jti = std::cell::Cell::new(0u32);
+    let introspect = |token: &str, hint: oauth::TokenTypeHint| {
+        rs_jti.set(rs_jti.get() + 1);
+        let auth = client_assertion_for(&rs_key, "rs", &format!("rs-{}", rs_jti.get()), now_token);
+        srv.introspect(token, hint, "rs", &auth, now_token)
+            .unwrap_or_else(|e| panic!("{case}: introspect: {e}"))
+    };
+
     match action {
         "revoke_access" => {
-            assert!(srv
-                .introspect(&first.access_token, oauth::TokenTypeHint::AccessToken, now_token)
-                .unwrap()
-                .active);
+            assert!(introspect(&first.access_token, oauth::TokenTypeHint::AccessToken).active);
             srv.revoke(
                 &first.access_token,
                 oauth::TokenTypeHint::AccessToken,
-                client_id,
+                client_id, &oauth::ClientAssertion::default(),
                 now_token,
             )
             .unwrap();
-            assert!(!srv
-                .introspect(&first.access_token, oauth::TokenTypeHint::AccessToken, now_token)
-                .unwrap()
-                .active);
+            assert!(!introspect(&first.access_token, oauth::TokenTypeHint::AccessToken).active);
             assert_eq!(
                 srv.userinfo(&first.access_token, now_token, None, "https://auth.example/userinfo")
                     .unwrap_err()
@@ -387,12 +448,9 @@ fn run_token_lifecycle_vector(path: &Path) {
             );
         }
         "revoke_refresh" => {
-            srv.revoke(&rt, oauth::TokenTypeHint::RefreshToken, client_id, now_token)
+            srv.revoke(&rt, oauth::TokenTypeHint::RefreshToken, client_id, &oauth::ClientAssertion::default(), now_token)
                 .unwrap();
-            assert!(!srv
-                .introspect(&rt, oauth::TokenTypeHint::RefreshToken, now_token)
-                .unwrap()
-                .active);
+            assert!(!introspect(&rt, oauth::TokenTypeHint::RefreshToken).active);
         }
         "refresh" => {
             let second = srv
@@ -404,6 +462,8 @@ fn run_token_lifecycle_vector(path: &Path) {
                         client_id: client_id.into(),
                         code_verifier: String::new(),
                         refresh_token: rt,
+                        client_assertion_type: None,
+                        client_assertion: None,
                     },
                     now_refresh, None, "https://auth.example/token")
                 .unwrap_or_else(|e| panic!("{case}: refresh: {e}"));
@@ -435,6 +495,8 @@ fn run_token_lifecycle_vector(path: &Path) {
                         client_id: client_id.into(),
                         code_verifier: String::new(),
                         refresh_token: rt.clone(),
+                        client_assertion_type: None,
+                        client_assertion: None,
                     },
                     now_refresh, None, "https://auth.example/token")
                 .unwrap();
@@ -447,6 +509,8 @@ fn run_token_lifecycle_vector(path: &Path) {
                         client_id: client_id.into(),
                         code_verifier: String::new(),
                         refresh_token: rt,
+                        client_assertion_type: None,
+                        client_assertion: None,
                     },
                     now_refresh + 1, None, "https://auth.example/token")
                 .expect_err("reuse");
@@ -461,6 +525,8 @@ fn run_token_lifecycle_vector(path: &Path) {
                         client_id: client_id.into(),
                         code_verifier: String::new(),
                         refresh_token: rotated,
+                        client_assertion_type: None,
+                        client_assertion: None,
                     },
                     now_refresh + 2, None, "https://auth.example/token")
                 .expect_err("family dead");
@@ -508,7 +574,9 @@ fn run_par_vector(path: &Path) {
                 scope: optional_string(steps, "scope").map(str::to_owned),
                 nonce: None,
                 request_uri: None,
+                request: None,
             },
+            &oauth::ClientAssertion::default(),
             now_par,
         )
         .unwrap_or_else(|e| panic!("{case}: par: {e}"));
@@ -527,6 +595,7 @@ fn run_par_vector(path: &Path) {
                         scope: None,
                         nonce: None,
                         request_uri: Some(pushed.request_uri),
+                        request: None,
                     },
                     now_auth,
                 )
@@ -543,6 +612,8 @@ fn run_par_vector(path: &Path) {
                         client_id: client_id.into(),
                         code_verifier: verifier.into(),
                         refresh_token: String::new(),
+                        client_assertion_type: None,
+                        client_assertion: None,
                     },
                     now_token, None, "https://auth.example/token")
                 .unwrap();
@@ -560,6 +631,7 @@ fn run_par_vector(path: &Path) {
                     scope: None,
                     nonce: None,
                     request_uri: Some(pushed.request_uri.clone()),
+                    request: None,
                 },
                 now_auth,
             )
@@ -576,6 +648,7 @@ fn run_par_vector(path: &Path) {
                         scope: None,
                         nonce: None,
                         request_uri: Some(pushed.request_uri),
+                        request: None,
                     },
                     now_auth + 1,
                 )
@@ -623,6 +696,7 @@ fn run_dpop_vector(path: &Path) {
                 scope: Some("read".into()),
                 nonce: None,
                 request_uri: None,
+                request: None,
             },
             now_auth,
         )
@@ -642,6 +716,8 @@ fn run_dpop_vector(path: &Path) {
         client_id: client_id.into(),
         code_verifier: verifier.into(),
         refresh_token: String::new(),
+        client_assertion_type: None,
+        client_assertion: None,
     };
 
     let exchange_ok = |srv: &AuthorizationServer, jti: &str| {
@@ -846,6 +922,9 @@ fn run_admin_vector(path: &Path) {
                     client_id: client_id.into(),
                     redirect_uris: vec![redirect_uri.into()],
                     client_name: optional_string(steps, "client_name").map(str::to_owned),
+                    token_endpoint_auth: Default::default(),
+                    require_signed_request_object: false,
+                    resource_server: false,
                 },
             )
             .unwrap_or_else(|e| panic!("{case}: {e}"));
@@ -866,6 +945,7 @@ fn run_admin_vector(path: &Path) {
                         scope: Some("read".into()),
                         nonce: None,
                         request_uri: None,
+                        request: None,
                     },
                     now_auth,
                 )
@@ -882,6 +962,8 @@ fn run_admin_vector(path: &Path) {
                         client_id: client_id.into(),
                         code_verifier: verifier.into(),
                         refresh_token: String::new(),
+                        client_assertion_type: None,
+                        client_assertion: None,
                     },
                     now_token,
                     None,
@@ -926,6 +1008,8 @@ fn run_dcr_vector(path: &Path) {
                 client_name: optional_string(steps, "client_name").map(str::to_owned),
                 token_endpoint_auth_method: optional_string(steps, "token_endpoint_auth_method")
                     .map(str::to_owned),
+                jwks: optional_string(steps, "jwks").map(str::to_owned),
+                require_signed_request_object: bool_field(steps, "require_signed_request_object"),
             });
             if bool_field(expect, "ok") {
                 result.unwrap_or_else(|e| panic!("{case}: {e}"));
@@ -941,6 +1025,8 @@ fn run_dcr_vector(path: &Path) {
                     redirect_uris: vec![redirect_uri.into()],
                     client_name: optional_string(steps, "client_name").map(str::to_owned),
                     token_endpoint_auth_method: Some("none".into()),
+                    jwks: None,
+                    require_signed_request_object: false,
                 })
                 .unwrap_or_else(|e| panic!("{case}: {e}"));
             let client_id = &reg.client_id;
@@ -960,6 +1046,7 @@ fn run_dcr_vector(path: &Path) {
                         scope: Some("read".into()),
                         nonce: None,
                         request_uri: None,
+                        request: None,
                     },
                     now_auth,
                 )
@@ -976,6 +1063,8 @@ fn run_dcr_vector(path: &Path) {
                         client_id: client_id.clone(),
                         code_verifier: verifier.into(),
                         refresh_token: String::new(),
+                        client_assertion_type: None,
+                        client_assertion: None,
                     },
                     now_token,
                     None,
@@ -994,5 +1083,343 @@ fn dcr_shared_vectors() {
     assert!(!files.is_empty(), "no dcr vectors");
     for f in files {
         run_dcr_vector(&f);
+    }
+}
+
+/// Client JWKS for `svc` in `testvectors/client_auth/schema.json` (RFC 8037 A.2 public key).
+const CLIENT_AUTH_SVC_JWKS: &str = r#"{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"rfc8037-a2","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#;
+
+/// Server for `testvectors/client_auth/` and `testvectors/jar/`: public `spa`,
+/// `private_key_jwt` `svc`, and `svc-strict` (also requires signed request objects).
+fn make_confidential_server() -> AuthorizationServer {
+    make_confidential_server_with(ServerConfig::new("https://auth.example", "api"))
+}
+
+fn make_confidential_server_with(config: ServerConfig) -> AuthorizationServer {
+    AuthorizationServer::new(
+        config,
+        vec![
+            Client::new("spa", vec!["https://app.example/cb".into()]),
+            Client::private_key_jwt(
+                "svc",
+                vec!["https://svc.example/cb".into()],
+                CLIENT_AUTH_SVC_JWKS,
+            ),
+            Client {
+                require_signed_request_object: true,
+                ..Client::private_key_jwt(
+                    "svc-strict",
+                    vec!["https://svc.example/cb".into()],
+                    CLIENT_AUTH_SVC_JWKS,
+                )
+            },
+        ],
+        generate_signing_key(Alg::EdDSA).expect("key"),
+    )
+}
+
+fn run_client_auth_vector(path: &Path) {
+    let case = path.display().to_string();
+    let text = fs::read(path).unwrap_or_else(|e| panic!("{case}: {e}"));
+    let root = json::parse(&text).unwrap_or_else(|e| panic!("{case}: {e}"));
+    assert_eq!(string(&root, "id"), path.file_stem().unwrap().to_str().unwrap());
+    let steps = root.get("steps").expect("steps");
+    let expect = root.get("expect").expect("expect");
+    let client_id = string(steps, "client_id");
+    let redirect_uri = string(steps, "redirect_uri");
+    let verifier = string(steps, "code_verifier");
+    let now_auth = integer(steps, "now_authorize");
+    let now_token = integer(steps, "now_token");
+
+    let mut config = ServerConfig::new("https://auth.example", "api");
+    config.require_client_assertion_typ = bool_field(steps, "require_client_assertion_typ");
+    let srv = make_confidential_server_with(config);
+    let authorize_request = || AuthorizeRequest {
+        response_type: "code".into(),
+        client_id: client_id.into(),
+        redirect_uri: redirect_uri.into(),
+        code_challenge: pkce::challenge_s256(verifier).unwrap(),
+        code_challenge_method: "S256".into(),
+        state: None,
+        scope: Some("read".into()),
+        nonce: None,
+        request_uri: None,
+        request: None,
+    };
+    let issue_code = || {
+        let pending = srv
+            .begin_authorize(&authorize_request(), now_auth)
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+        srv.finish_authorize(pending, &LoginSubject::new(string(steps, "subject")), now_auth)
+            .unwrap_or_else(|e| panic!("{case}: {e}"))
+            .code
+    };
+    let client_auth = oauth::ClientAssertion {
+        client_assertion_type: optional_string(steps, "client_assertion_type").map(str::to_owned),
+        client_assertion: optional_string(steps, "client_assertion").map(str::to_owned),
+    };
+    let exchange = |code: String| {
+        srv.exchange_token(
+            &TokenRequest {
+                grant_type: "authorization_code".into(),
+                code,
+                redirect_uri: redirect_uri.into(),
+                client_id: client_id.into(),
+                code_verifier: verifier.into(),
+                refresh_token: String::new(),
+                client_assertion_type: client_auth.client_assertion_type.clone(),
+                client_assertion: client_auth.client_assertion.clone(),
+            },
+            now_token,
+            None,
+            "https://auth.example/token",
+        )
+    };
+
+    // `Some(token)` when the endpoint was /token and succeeded.
+    let mut result: Result<Option<oauth::TokenSuccess>, OAuthError> =
+        match optional_string(steps, "endpoint").unwrap_or("token") {
+            "token" => exchange(issue_code()).map(Some),
+            "par" => srv
+                .push_authorization(&authorize_request(), &client_auth, now_token)
+                .map(|ok| {
+                    assert!(ok.request_uri.starts_with("urn:ietf:params:oauth:request_uri:"));
+                    None
+                }),
+            "revoke" => srv
+                .revoke(
+                    string(steps, "token"),
+                    oauth::TokenTypeHint::None,
+                    client_id,
+                    &client_auth,
+                    now_token,
+                )
+                .map(|()| None),
+            other => panic!("{case}: unknown endpoint {other}"),
+        };
+    if bool_field(steps, "replay_assertion") {
+        result.unwrap_or_else(|e| panic!("{case}: first use: {e}"));
+        // Client authentication runs before the code is redeemed, so the replay
+        // fails with invalid_client rather than consuming the code.
+        result = exchange(issue_code()).map(Some);
+        assert!(
+            matches!(result, Err(OAuthError::InvalidClient)),
+            "{case}: replay should fail client auth first"
+        );
+    }
+
+    if bool_field(expect, "ok") {
+        let Some(tok) = result.unwrap_or_else(|e| panic!("{case}: {e}")) else {
+            return;
+        };
+        let jwks = Jwks::parse(srv.jwks_document_at(now_token).as_bytes()).unwrap();
+        let verified = verify::verify(
+            tok.access_token.as_bytes(),
+            &jwks,
+            &Policy {
+                algorithms: vec![Alg::EdDSA],
+                issuer: Some("https://auth.example".into()),
+                audience: Some("api".into()),
+                now: now_token,
+                leeway: 0,
+                typ: Some("at+jwt".into()),
+                max_token_bytes: 8192,
+            },
+        )
+        .unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(
+            verified.claims.get("client_id").and_then(Value::as_str),
+            Some(client_id),
+            "{case}"
+        );
+    } else {
+        let err = result.expect_err("expected client auth failure");
+        assert_eq!(err.code(), string(expect, "error"), "{case}");
+    }
+}
+
+#[test]
+fn client_auth_shared_vectors() {
+    let files = load_json_vectors(&client_auth_vectors_dir());
+    assert!(!files.is_empty(), "no client_auth vectors");
+    for f in files {
+        run_client_auth_vector(&f);
+    }
+}
+
+fn run_jar_vector(path: &Path) {
+    let case = path.display().to_string();
+    let text = fs::read(path).unwrap_or_else(|e| panic!("{case}: {e}"));
+    let root = json::parse(&text).unwrap_or_else(|e| panic!("{case}: {e}"));
+    assert_eq!(string(&root, "id"), path.file_stem().unwrap().to_str().unwrap());
+    let steps = root.get("steps").expect("steps");
+    let expect = root.get("expect").expect("expect");
+    let client_id = string(steps, "client_id");
+    let now = integer(steps, "now");
+    let empty = Value::Object(Vec::new());
+    let outer = steps.get("outer").unwrap_or(&empty);
+    let outer_str = |name: &str| optional_string(outer, name).map(str::to_owned);
+
+    let srv = make_confidential_server();
+    let req = AuthorizeRequest {
+        response_type: outer_str("response_type").unwrap_or_default(),
+        client_id: client_id.into(),
+        redirect_uri: outer_str("redirect_uri").unwrap_or_default(),
+        code_challenge: outer_str("code_challenge").unwrap_or_default(),
+        code_challenge_method: outer_str("code_challenge_method").unwrap_or_default(),
+        state: outer_str("state"),
+        scope: outer_str("scope"),
+        nonce: outer_str("nonce"),
+        request_uri: outer_str("request_uri"),
+        request: optional_string(steps, "request").map(str::to_owned),
+    };
+    let result = match string(steps, "endpoint") {
+        "authorize" => srv.begin_authorize(&req, now),
+        "par" => {
+            let client_auth = oauth::ClientAssertion {
+                client_assertion_type: optional_string(steps, "client_assertion_type")
+                    .map(str::to_owned),
+                client_assertion: optional_string(steps, "client_assertion").map(str::to_owned),
+            };
+            srv.push_authorization(&req, &client_auth, now).and_then(|par| {
+                srv.begin_authorize(
+                    &AuthorizeRequest {
+                        response_type: String::new(),
+                        client_id: client_id.into(),
+                        redirect_uri: String::new(),
+                        code_challenge: String::new(),
+                        code_challenge_method: String::new(),
+                        state: None,
+                        scope: None,
+                        nonce: None,
+                        request_uri: Some(par.request_uri),
+                        request: None,
+                    },
+                    now,
+                )
+            })
+        }
+        other => panic!("{case}: unknown endpoint {other}"),
+    };
+
+    if bool_field(expect, "ok") {
+        let pending = result.unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(pending.client_id, client_id, "{case}");
+        assert_eq!(pending.redirect_uri, string(expect, "redirect_uri"), "{case}");
+        assert_eq!(pending.state.as_deref(), optional_string(expect, "state"), "{case}");
+        assert_eq!(pending.code_challenge, string(expect, "code_challenge"), "{case}");
+    } else {
+        let err = result.expect_err("expected request object failure");
+        assert_eq!(err.code(), string(expect, "error"), "{case}");
+    }
+}
+
+#[test]
+fn jar_shared_vectors() {
+    let files = load_json_vectors(&jar_vectors_dir());
+    assert!(!files.is_empty(), "no jar vectors");
+    for f in files {
+        run_jar_vector(&f);
+    }
+}
+
+fn run_introspect_vector(path: &Path) {
+    let case = path.display().to_string();
+    let text = fs::read(path).unwrap_or_else(|e| panic!("{case}: {e}"));
+    let root = json::parse(&text).unwrap_or_else(|e| panic!("{case}: {e}"));
+    assert_eq!(string(&root, "id"), path.file_stem().unwrap().to_str().unwrap());
+    let steps = root.get("steps").expect("steps");
+    let expect = root.get("expect").expect("expect");
+    let verifier = string(steps, "code_verifier");
+    let now_auth = integer(steps, "now_authorize");
+    let now = integer(steps, "now");
+    let token_client = string(steps, "token_client");
+    let redirect_uri = string(steps, &format!("redirect_uri_{token_client}"));
+
+    let srv = AuthorizationServer::new(
+        ServerConfig::new("https://auth.example", "api"),
+        vec![
+            Client::new("spa", vec!["https://app.example/cb".into()]),
+            Client::private_key_jwt(
+                "svc",
+                vec!["https://svc.example/cb".into()],
+                CLIENT_AUTH_SVC_JWKS,
+            ),
+            Client {
+                resource_server: true,
+                ..Client::private_key_jwt("rs", Vec::new(), CLIENT_AUTH_SVC_JWKS)
+            },
+        ],
+        generate_signing_key(Alg::EdDSA).expect("key"),
+    );
+
+    let pending = srv
+        .begin_authorize(
+            &AuthorizeRequest {
+                response_type: "code".into(),
+                client_id: token_client.into(),
+                redirect_uri: redirect_uri.into(),
+                code_challenge: pkce::challenge_s256(verifier).unwrap(),
+                code_challenge_method: "S256".into(),
+                state: None,
+                scope: Some("read".into()),
+                nonce: None,
+                request_uri: None,
+                request: None,
+            },
+            now_auth,
+        )
+        .unwrap_or_else(|e| panic!("{case}: {e}"));
+    let code = srv
+        .finish_authorize(pending, &LoginSubject::new(string(steps, "subject")), now_auth)
+        .unwrap_or_else(|e| panic!("{case}: {e}"))
+        .code;
+    let token_assertion = optional_string(steps, "token_client_assertion");
+    let tok = srv
+        .exchange_token(
+            &TokenRequest {
+                grant_type: "authorization_code".into(),
+                code,
+                redirect_uri: redirect_uri.into(),
+                client_id: token_client.into(),
+                code_verifier: verifier.into(),
+                refresh_token: String::new(),
+                client_assertion_type: token_assertion
+                    .map(|_| oauth::CLIENT_ASSERTION_TYPE_JWT_BEARER.to_owned()),
+                client_assertion: token_assertion.map(str::to_owned),
+            },
+            now,
+            None,
+            "https://auth.example/token",
+        )
+        .unwrap_or_else(|e| panic!("{case}: token: {e}"));
+
+    let caller_auth = oauth::ClientAssertion {
+        client_assertion_type: optional_string(steps, "caller_assertion_type").map(str::to_owned),
+        client_assertion: optional_string(steps, "caller_assertion").map(str::to_owned),
+    };
+    let result = srv.introspect(
+        &tok.access_token,
+        oauth::TokenTypeHint::AccessToken,
+        string(steps, "caller"),
+        &caller_auth,
+        now,
+    );
+    if bool_field(expect, "ok") {
+        let info = result.unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(info.active, bool_field(expect, "active"), "{case}");
+        assert_eq!(info.client_id.as_deref(), optional_string(expect, "client_id"), "{case}");
+    } else {
+        let err = result.expect_err("expected introspection failure");
+        assert_eq!(err.code(), string(expect, "error"), "{case}");
+    }
+}
+
+#[test]
+fn introspect_shared_vectors() {
+    let files = load_json_vectors(&introspect_vectors_dir());
+    assert!(!files.is_empty(), "no introspect vectors");
+    for f in files {
+        run_introspect_vector(&f);
     }
 }

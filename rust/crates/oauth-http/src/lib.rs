@@ -14,9 +14,9 @@ use axum::{Json, Router};
 use jose::alg::Alg;
 use jose::signing::{generate_signing_key, SigningKey};
 use oauth::{
-    AuthorizationServer, AuthorizeRequest, Client, DirectoryBind, DynamicClientRequest,
+    AuthorizationServer, AuthorizeRequest, Client, ClientAssertion, DirectoryBind, DynamicClientRequest,
     LoginSubject, OAuthError, OidcRpConfig, PendingAuthorization, ServerConfig, TokenRequest,
-    TokenTypeHint, DEMO_ADMIN_TOKEN,
+    TokenEndpointAuth, TokenTypeHint, DEMO_ADMIN_TOKEN,
 };
 use serde::Deserialize;
 
@@ -253,6 +253,9 @@ async fn admin_list_clients(State(state): State<AppState>, headers: HeaderMap) -
                         "client_id": c.client_id,
                         "redirect_uris": c.redirect_uris,
                         "client_name": c.client_name,
+                        "token_endpoint_auth_method": c.token_endpoint_auth.method(),
+                        "require_signed_request_object": c.require_signed_request_object,
+                        "resource_server": c.resource_server,
                     })
                 })
                 .collect();
@@ -272,6 +275,30 @@ pub struct AdminCreateClientBody {
     pub client_id: String,
     pub redirect_uris: Vec<String>,
     pub client_name: Option<String>,
+    /// `none` (default) or `private_key_jwt` (ADR 0014).
+    pub token_endpoint_auth_method: Option<String>,
+    /// Public JWKS object; required for `private_key_jwt`.
+    pub jwks: Option<serde_json::Value>,
+    /// RFC 9101 §10.5 (ADR 0015 B2).
+    #[serde(default)]
+    pub require_signed_request_object: bool,
+    /// May introspect any token (ADR 0016); requires `private_key_jwt`.
+    #[serde(default)]
+    pub resource_server: bool,
+}
+
+/// Maps RFC 7591 `token_endpoint_auth_method` + `jwks` to the client model.
+fn client_auth_from_body(
+    method: Option<&str>,
+    jwks: Option<&serde_json::Value>,
+) -> Option<TokenEndpointAuth> {
+    match (method, jwks) {
+        (None | Some("none"), None) => Some(TokenEndpointAuth::None),
+        (Some("private_key_jwt"), Some(jwks)) => Some(TokenEndpointAuth::PrivateKeyJwt {
+            jwks: jwks.to_string(),
+        }),
+        _ => None,
+    }
 }
 
 async fn admin_create_client(
@@ -279,10 +306,22 @@ async fn admin_create_client(
     headers: HeaderMap,
     Json(body): Json<AdminCreateClientBody>,
 ) -> Response {
+    let Some(token_endpoint_auth) =
+        client_auth_from_body(body.token_endpoint_auth_method.as_deref(), body.jwks.as_ref())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid_request" })),
+        )
+            .into_response();
+    };
     let client = Client {
         client_id: body.client_id,
         redirect_uris: body.redirect_uris,
         client_name: body.client_name,
+        token_endpoint_auth,
+        require_signed_request_object: body.require_signed_request_object,
+        resource_server: body.resource_server,
     };
     match state.server.create_client(admin_bearer(&headers), client) {
         Ok(c) => (
@@ -291,6 +330,9 @@ async fn admin_create_client(
                 "client_id": c.client_id,
                 "redirect_uris": c.redirect_uris,
                 "client_name": c.client_name,
+                "token_endpoint_auth_method": c.token_endpoint_auth.method(),
+                "require_signed_request_object": c.require_signed_request_object,
+                "resource_server": c.resource_server,
             })),
         )
             .into_response(),
@@ -384,6 +426,8 @@ pub struct AuthorizeQuery {
     pub scope: Option<String>,
     pub nonce: Option<String>,
     pub request_uri: Option<String>,
+    /// RFC 9101 request object (ADR 0015).
+    pub request: Option<String>,
 }
 
 async fn authorize(
@@ -400,6 +444,7 @@ async fn authorize(
         scope: q.scope,
         nonce: q.nonce,
         request_uri: q.request_uri,
+        request: q.request,
     };
 
     match state.server.begin_authorize(&req, now_unix()) {
@@ -440,6 +485,10 @@ pub struct ParForm {
     pub state: Option<String>,
     pub scope: Option<String>,
     pub nonce: Option<String>,
+    /// RFC 9101 request object (ADR 0015).
+    pub request: Option<String>,
+    pub client_assertion_type: Option<String>,
+    pub client_assertion: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -447,6 +496,11 @@ pub struct RegisterClientBody {
     pub redirect_uris: Option<Vec<String>>,
     pub client_name: Option<String>,
     pub token_endpoint_auth_method: Option<String>,
+    /// Inline public JWKS object for `private_key_jwt` (ADR 0014).
+    pub jwks: Option<serde_json::Value>,
+    /// RFC 9101 §10.5 (ADR 0015 B2).
+    #[serde(default)]
+    pub require_signed_request_object: bool,
 }
 
 async fn register_client(
@@ -457,6 +511,8 @@ async fn register_client(
         redirect_uris: body.redirect_uris.unwrap_or_default(),
         client_name: body.client_name,
         token_endpoint_auth_method: body.token_endpoint_auth_method,
+        jwks: body.jwks.map(|v| v.to_string()),
+        require_signed_request_object: body.require_signed_request_object,
     };
     match state.server.register_client(&req) {
         Ok(ok) => (
@@ -465,7 +521,8 @@ async fn register_client(
                 "client_id": ok.client_id,
                 "redirect_uris": ok.redirect_uris,
                 "client_name": ok.client_name,
-                "token_endpoint_auth_method": "none",
+                "token_endpoint_auth_method": ok.token_endpoint_auth_method,
+                "require_signed_request_object": ok.require_signed_request_object,
                 "grant_types": ["authorization_code", "refresh_token"],
                 "response_types": ["code"],
             })),
@@ -490,13 +547,21 @@ async fn par(State(state): State<AppState>, Form(form): Form<ParForm>) -> Respon
         scope: form.scope,
         nonce: form.nonce,
         request_uri: None,
+        request: form.request,
     };
-    match state.server.push_authorization(&req, now_unix()) {
+    let client_auth = ClientAssertion {
+        client_assertion_type: form.client_assertion_type,
+        client_assertion: form.client_assertion,
+    };
+    match state.server.push_authorization(&req, &client_auth, now_unix()) {
         Ok(ok) => Json(serde_json::json!({
             "request_uri": ok.request_uri,
             "expires_in": ok.expires_in,
         }))
         .into_response(),
+        Err(err @ (OAuthError::InvalidClient | OAuthError::UnauthorizedClient)) => {
+            token_error(err)
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err.code() })),
@@ -1134,6 +1199,8 @@ pub struct TokenForm {
     pub client_id: Option<String>,
     pub code_verifier: Option<String>,
     pub refresh_token: Option<String>,
+    pub client_assertion_type: Option<String>,
+    pub client_assertion: Option<String>,
 }
 
 fn dpop_header(headers: &HeaderMap) -> Option<&str> {
@@ -1152,6 +1219,8 @@ async fn token(
         client_id: form.client_id.unwrap_or_default(),
         code_verifier: form.code_verifier.unwrap_or_default(),
         refresh_token: form.refresh_token.unwrap_or_default(),
+        client_assertion_type: form.client_assertion_type,
+        client_assertion: form.client_assertion,
     };
     let htu = format!("{}/token", state.server.config.issuer);
     match state
@@ -1198,8 +1267,12 @@ async fn token(
 
 fn token_error(err: OAuthError) -> Response {
     let status = match err {
-        OAuthError::InvalidRequest | OAuthError::UnsupportedGrantType => StatusCode::BAD_REQUEST,
-        OAuthError::UnauthorizedClient | OAuthError::InvalidToken => StatusCode::UNAUTHORIZED,
+        OAuthError::InvalidRequest
+        | OAuthError::UnsupportedGrantType
+        | OAuthError::InvalidRequestObject => StatusCode::BAD_REQUEST,
+        OAuthError::UnauthorizedClient | OAuthError::InvalidClient | OAuthError::InvalidToken => {
+            StatusCode::UNAUTHORIZED
+        }
         OAuthError::InvalidGrant | OAuthError::UseDpopNonce => StatusCode::BAD_REQUEST,
         OAuthError::ServerError => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -1292,29 +1365,53 @@ pub struct RevokeForm {
     pub token: Option<String>,
     pub token_type_hint: Option<String>,
     pub client_id: Option<String>,
+    pub client_assertion_type: Option<String>,
+    pub client_assertion: Option<String>,
 }
 
 async fn revoke(State(state): State<AppState>, Form(form): Form<RevokeForm>) -> Response {
     let client_id = form.client_id.unwrap_or_default();
     let token = form.token.unwrap_or_default();
     let hint = TokenTypeHint::parse(form.token_type_hint.as_deref());
-    // RFC 7009: always 200 for the client when the request is authorized.
-    let _ = state
+    let client_auth = ClientAssertion {
+        client_assertion_type: form.client_assertion_type,
+        client_assertion: form.client_assertion,
+    };
+    // RFC 7009 §2.2: 200 once the client is authenticated, whether or not the
+    // token was valid; client authentication failures are `invalid_client`.
+    match state
         .server
-        .revoke(&token, hint, &client_id, now_unix());
-    StatusCode::OK.into_response()
+        .revoke(&token, hint, &client_id, &client_auth, now_unix())
+    {
+        Err(err @ (OAuthError::InvalidClient | OAuthError::UnauthorizedClient)) => {
+            token_error(err)
+        }
+        _ => StatusCode::OK.into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
 pub struct IntrospectForm {
     pub token: Option<String>,
     pub token_type_hint: Option<String>,
+    /// Caller identity; must be a `private_key_jwt` client (ADR 0016).
+    pub client_id: Option<String>,
+    pub client_assertion_type: Option<String>,
+    pub client_assertion: Option<String>,
 }
 
 async fn introspect(State(state): State<AppState>, Form(form): Form<IntrospectForm>) -> Response {
     let token = form.token.unwrap_or_default();
     let hint = TokenTypeHint::parse(form.token_type_hint.as_deref());
-    match state.server.introspect(&token, hint, now_unix()) {
+    let caller = form.client_id.unwrap_or_default();
+    let client_auth = ClientAssertion {
+        client_assertion_type: form.client_assertion_type,
+        client_assertion: form.client_assertion,
+    };
+    match state
+        .server
+        .introspect(&token, hint, &caller, &client_auth, now_unix())
+    {
         Ok(info) => {
             let mut body = serde_json::json!({ "active": info.active });
             if info.active {
@@ -1338,6 +1435,9 @@ async fn introspect(State(state): State<AppState>, Form(form): Form<IntrospectFo
                 }
             }
             Json(body).into_response()
+        }
+        Err(err @ (OAuthError::InvalidClient | OAuthError::UnauthorizedClient)) => {
+            token_error(err)
         }
         Err(_) => Json(serde_json::json!({ "active": false })).into_response(),
     }

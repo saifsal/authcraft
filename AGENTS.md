@@ -4,7 +4,7 @@
 
 authcraft is an educational OAuth 2.0 / OpenID Connect identity provider. Its purpose is to learn the protocols by implementing the layers underneath them (JOSE, token issuance, verification, and later the OAuth and OIDC flows) and to compare independent implementations of the same security-critical code with a shared test-vector contract. It has had no external review. It is not a production identity provider.
 
-Milestone M0 (JOSE) is complete for the shared-vector contract. The Rust library crate `jose` at `rust/crates/jose` signs and verifies compact JWS/JWT payloads, parses JWK and JWKS documents, computes RFC 7638 thumbprints, and enforces the verifier rules in `docs/adr/0003-verifier-check-order.md`. Generated vectors live under `testvectors/generated/`; compact RFC examples under `testvectors/rfc/`. Zig (`zig/`) and Go (`go/jose`) implement the same verifier; `go/harness` differentials against `jose-cli`. Milestone M1 (`oauth` + `oauth-http`, `testvectors/oauth/`) is complete. M2 OIDC (`testvectors/oidc/`) is complete. M3 token lifecycle (ADR 0008, `testvectors/token/`) is complete for B1–B3. M4 hardening (optional PAR + DPoP, ADR 0009; [RFC 9700 checklist](docs/rfc-9700-checklist.md)) is complete for this slice. M5 authentication (ADR 0010) is complete for this slice: Argon2id passwords, TOTP, and WebAuthn second factors. M6 control plane (ADR 0011) is complete for this slice: admin API, dynamic client registration, and SCIM Users. M7 federation (ADR 0012) is complete for this slice: OIDC RP connector and LDAP MemoryDirectory gateway. M8 assurance (ADR 0013) is complete for this slice: attack harness, cargo-fuzz CI smoke, and an OpenID conformance checklist. Post-M8 hardening continues from the RFC 9700 open list (e.g. RFC 9207 `iss` on authorize redirects).
+Milestone M0 (JOSE) is complete for the shared-vector contract. The Rust library crate `jose` at `rust/crates/jose` signs and verifies compact JWS/JWT payloads, parses JWK and JWKS documents, computes RFC 7638 thumbprints, and enforces the verifier rules in `docs/adr/0003-verifier-check-order.md`. Generated vectors live under `testvectors/generated/`; compact RFC examples under `testvectors/rfc/`. Zig (`zig/`) and Go (`go/jose`) implement the same verifier; `go/harness` differentials against `jose-cli`. Milestone M1 (`oauth` + `oauth-http`, `testvectors/oauth/`) is complete. M2 OIDC (`testvectors/oidc/`) is complete. M3 token lifecycle (ADR 0008, `testvectors/token/`) is complete for B1–B3. M4 hardening (optional PAR + DPoP, ADR 0009; [RFC 9700 checklist](docs/rfc-9700-checklist.md)) is complete for this slice. M5 authentication (ADR 0010) is complete for this slice: Argon2id passwords, TOTP, and WebAuthn second factors. M6 control plane (ADR 0011) is complete for this slice: admin API, dynamic client registration, and SCIM Users. M7 federation (ADR 0012) is complete for this slice: OIDC RP connector and LDAP MemoryDirectory gateway. M8 assurance (ADR 0013) is complete for this slice: attack harness, cargo-fuzz CI smoke, and an OpenID conformance checklist. Post-M8 hardening continues from the RFC 9700 open list (e.g. RFC 9207 `iss` on authorize redirects; `private_key_jwt` client auth at `/token`, `/par`, `/revoke`, ADR 0014, `testvectors/client_auth/`; JAR request objects, ADR 0015, `testvectors/jar/`; authenticated `/introspect`, ADR 0016, `testvectors/introspect/`).
 
 M0 verifier work is in place (Rust, Zig, Go, shared vectors, CI, Zig C ABI, `authcraft-edge` sidecar). M1 (`oauth` + `oauth-http`, ADR 0005) and M2 OIDC (ADR 0006) are complete. [`docs/rfc-conformance.md`](docs/rfc-conformance.md) remains the scope map; [`docs/oauth-m1.md`](docs/oauth-m1.md) and [`docs/oauth-m2.md`](docs/oauth-m2.md) cover those slices. Accepted decisions are in [`docs/adr/`](docs/adr/). The milestone list through M8 is in [`README.md`](README.md).
 
@@ -14,7 +14,7 @@ M0 verifier work is in place (Rust, Zig, Go, shared vectors, CI, Zig C ABI, `aut
 .
 ├── .github/
 │   └── workflows/
-│       └── ci.yml                         # Rust/Zig/Go tests + gen-vectors dirty check
+│       └── ci.yml                         # Rust/Zig/Go tests, gen-vectors dirty check, fuzz smoke
 ├── docs/
 │   ├── adr/
 │   │   ├── 0001-eddsa-default.md          # EdDSA default; HS256 verify-only; no `none`
@@ -23,46 +23,70 @@ M0 verifier work is in place (Rust, Zig, Go, shared vectors, CI, Zig C ABI, `aut
 │   │   ├── 0004-zig-c-abi.md              # Zig verify C ABI for embedding
 │   │   ├── 0005-oauth-code-pkce.md        # M1 authorization code + PKCE
 │   │   ├── 0006-oidc-core-code.md         # M2 OpenID Connect (code + PKCE)
-│   │   └── 0007-zig-edge-sidecar.md       # Zig authcraft-edge verify sidecar
-│   ├── rfc-conformance.md                 # M0/M1/M2 scope map
-│   ├── oauth-m1.md                        # M1 runbook
-│   └── oauth-m2.md                        # M2 OIDC runbook
+│   │   ├── 0007-zig-edge-sidecar.md       # Zig authcraft-edge verify sidecar
+│   │   ├── 0008-token-lifecycle.md        # M3 refresh / revoke / introspect / key rotation
+│   │   ├── 0009-hardening-par-dpop.md     # M4 PAR, DPoP, RFC 9207 iss
+│   │   ├── 0010-authentication.md         # M5 Argon2id, TOTP, WebAuthn
+│   │   ├── 0011-control-plane.md          # M6 admin API, DCR, SCIM
+│   │   ├── 0012-federation.md             # M7 OIDC RP, LDAP gateway
+│   │   ├── 0013-assurance.md              # M8 attack harness, fuzzing, conformance map
+│   │   ├── 0014-private-key-jwt.md        # confidential clients (RFC 7523)
+│   │   ├── 0015-jar-request-objects.md    # signed request objects (RFC 9101)
+│   │   └── 0016-protected-introspection.md # authenticated /introspect, resource servers
+│   ├── rfc-conformance.md                 # scope map per milestone
+│   ├── rfc-9700-checklist.md              # OAuth security BCP status
+│   ├── openid-conformance-checklist.md    # OIDF-style OP expectations
+│   └── oauth-m1.md … oauth-m8.md          # per-milestone runbooks
 ├── rust/
 │   ├── Cargo.toml                         # workspace; jose, jose-cli, oauth, oauth-http
 │   ├── Cargo.lock
 │   ├── mise.toml                          # rust = "stable"
 │   ├── crates/jose/
-│       ├── Cargo.toml                     # package jose 0.1.0, edition 2021, publish = false
-│       ├── src/
-│       │   ├── lib.rs                     # #![forbid(unsafe_code)]; module root
-│       │   ├── alg.rs                     # EdDSA, ES256, HS256
-│       │   ├── b64url.rs                  # strict unpadded canonical base64url
-│       │   ├── json.rs                    # strict JSON parser (duplicate keys rejected)
-│       │   ├── jwk.rs                     # Ed25519 and P-256 public keys; thumbprints
-│       │   ├── jwks.rs                    # JWKS parse and kid selection
-│       │   ├── signature.rs               # signature verification
-│       │   ├── signing.rs                 # EdDSA and ES256 signing; compact JWS
-│       │   └── verify.rs                  # compact JWS/JWT verification and claims
-│       ├── tests/thumbprint.rs            # RFC 8037 Appendix A thumbprint vectors
-│       └── tests/vectors.rs               # runs testvectors/ against the Rust verifier
-│   └── crates/jose-cli/
-│       ├── Cargo.toml                     # binary jose-cli (verify, keygen, sign, jwks, gen-vectors)
-│       ├── src/main.rs
-│       ├── src/gen_vectors.rs             # regenerates testvectors/generated/
-│       ├── tests/keygen.rs
-│       ├── tests/sign.rs
-│       ├── tests/jwks.rs
-│       ├── tests/gen_vectors.rs
-│       └── tests/verify.rs                # runs jose-cli against testvectors/
+│   │   ├── Cargo.toml                     # package jose 0.1.0, edition 2021, publish = false
+│   │   ├── src/
+│   │   │   ├── lib.rs                     # #![forbid(unsafe_code)]; module root
+│   │   │   ├── alg.rs                     # EdDSA, ES256, HS256
+│   │   │   ├── b64url.rs                  # strict unpadded canonical base64url
+│   │   │   ├── json.rs                    # strict JSON parser (duplicate keys rejected)
+│   │   │   ├── jwk.rs                     # Ed25519 and P-256 public keys; thumbprints
+│   │   │   ├── jwks.rs                    # JWKS parse and kid selection
+│   │   │   ├── signature.rs               # signature verification
+│   │   │   ├── signing.rs                 # EdDSA and ES256 signing; compact JWS
+│   │   │   └── verify.rs                  # compact JWS/JWT verification and claims
+│   │   ├── tests/thumbprint.rs            # RFC 8037 Appendix A thumbprint vectors
+│   │   └── tests/vectors.rs               # runs testvectors/ against the Rust verifier
+│   ├── crates/jose-cli/
+│   │   ├── Cargo.toml                     # binary jose-cli (verify, keygen, sign, jwks, gen-vectors)
+│   │   ├── src/main.rs
+│   │   ├── src/gen_vectors.rs             # regenerates testvectors/generated/
+│   │   └── tests/                         # keygen, sign, jwks, gen_vectors, verify
 │   ├── crates/oauth/
-│   │   ├── Cargo.toml                     # package oauth 0.1.0; depends on jose + ring
-│   │   ├── src/                           # pkce, client, code, token, id_token, server, error
-│   │   └── tests/vectors.rs               # runs testvectors/oauth/ and testvectors/oidc/
-│   └── crates/oauth-http/
-│       ├── Cargo.toml                     # Axum binary + lib; depends on oauth, jose
-│       ├── src/main.rs                    # binds 127.0.0.1:8089
-│       ├── src/lib.rs                     # /authorize, /token, /login, JWKS
-│       └── tests/e2e.rs                   # authorize → login → token → jose verify
+│   │   ├── Cargo.toml                     # package oauth 0.1.0; jose, ring, argon2, webauthn-rs
+│   │   ├── src/
+│   │   │   ├── server.rs                  # AuthorizationServer: authorize, token, PAR, DCR, admin, SCIM
+│   │   │   ├── client.rs                  # Client, TokenEndpointAuth, registry
+│   │   │   ├── client_auth.rs             # private_key_jwt assertions (ADR 0014)
+│   │   │   ├── request_object.rs          # JAR request objects (ADR 0015)
+│   │   │   ├── pkce.rs, code.rs, par.rs   # PKCE, authorization codes, pushed requests
+│   │   │   ├── token.rs, id_token.rs      # access token and ID token minting
+│   │   │   ├── refresh.rs, denylist.rs    # refresh families, access-token jti denylist
+│   │   │   ├── keyring.rs                 # signing-key rotation with grace JWKS
+│   │   │   ├── dpop.rs                    # DPoP proofs (RFC 9449)
+│   │   │   ├── users.rs, totp.rs, webauthn_mfa.rs # resource-owner authentication
+│   │   │   ├── scim.rs                    # SCIM 2.0 Users
+│   │   │   ├── federation/                # oidc_rp.rs, ldap.rs
+│   │   │   └── error.rs, lib.rs
+│   │   └── tests/
+│   │       ├── vectors.rs                 # runs every OAuth testvectors/ directory
+│   │       └── attack_harness.rs          # protocol attack negatives (ADR 0013)
+│   ├── crates/oauth-http/
+│   │   ├── Cargo.toml                     # Axum binary + lib; depends on oauth, jose
+│   │   ├── src/main.rs                    # binds 127.0.0.1:8089
+│   │   ├── src/lib.rs                     # HTTP routes for every endpoint
+│   │   ├── tests/e2e.rs                   # authorize → login → token → jose verify
+│   │   └── tests/confidential.rs          # private_key_jwt + JAR + introspect over HTTP
+│   └── fuzz/                              # cargo-fuzz targets (own Cargo.lock; not in workspace)
+│       └── fuzz_targets/                  # b64url_decode, json_parse, jose_verify, pkce_challenge
 ├── zig/
 │   ├── mise.toml                          # zig = "0.14.1"
 │   ├── build.zig
@@ -87,13 +111,23 @@ M0 verifier work is in place (Rust, Zig, Go, shared vectors, CI, Zig C ABI, `aut
 │   ├── mise.toml                          # go = "1.27.4"
 │   ├── go.mod                             # module github.com/saifsal/authcraft/go
 │   ├── jose/                              # compact JWS/JWT verifier (stdlib crypto)
-│   └── harness/                           # shared vectors + differential vs jose-cli
+│   └── harness/
+│       ├── vectors_test.go                # JOSE vectors + differential vs jose-cli
+│       └── oauth_jwt_test.go              # JWT layer of client_auth/jar/introspect vectors
 ├── testvectors/
+│   ├── README.md
+│   ├── schema.json                        # JOSE vector schema
 │   ├── generated/                         # ADR 0003 negative and boundary vectors
 │   ├── rfc/                               # compact examples copied from RFC 7515 and RFC 8037
-│   ├── oauth/                             # M1 PKCE / code-exchange vectors (ADR 0005)
-│   ├── oidc/                              # M2 openid / nonce / UserInfo vectors (ADR 0006)
-│   └── schema.json                        # JOSE vector schema
+│   ├── oauth/                             # M1 PKCE / code exchange (ADR 0005)
+│   ├── oidc/                              # M2 openid / nonce / UserInfo (ADR 0006)
+│   ├── token/                             # M3 refresh / revoke / introspect (ADR 0008)
+│   ├── par/, dpop/                        # M4 PAR and DPoP (ADR 0009)
+│   ├── authn/                             # M5 password / TOTP (ADR 0010)
+│   ├── admin/, dcr/                       # M6 admin API and registration (ADR 0011)
+│   ├── client_auth/                       # private_key_jwt (ADR 0014)
+│   ├── jar/                               # request objects (ADR 0015)
+│   └── introspect/                        # introspection callers (ADR 0016)
 ├── LICENSE                                # GNU GPL version 3
 ├── README.md
 └── AGENTS.md
@@ -210,7 +244,7 @@ Local tooling:
 
 ## Gotchas
 
-- The tree is the source of truth for what runs. M1 OAuth is Rust-only so far (`oauth` + `oauth-http`); there is no Zig/Go OAuth harness yet. Rust, Zig, and Go JOSE verifiers agree on the shared JOSE vectors; the Go harness differentially checks Go against `jose-cli`.
+- The tree is the source of truth for what runs. M1 OAuth is Rust-only so far (`oauth` + `oauth-http`); there is no Zig/Go OAuth harness yet. Rust, Zig, and Go JOSE verifiers agree on the shared JOSE vectors; the Go harness differentially checks Go against `jose-cli`. `go/harness/oauth_jwt_test.go` re-verifies the JWTs in `testvectors/client_auth/`, `jar/`, and `introspect/` at the JWT layer only; its `jwtVerdicts` table must classify every vector file in those directories.
 - `testvectors/generated/` holds the ADR 0003 minimum negative vector set and positive time-boundary cases. `testvectors/rfc/` holds compact examples copied from RFC 7515 and RFC 8037. They are run against Rust (`tests/vectors.rs`), Zig (`zig/src/vectors.zig`), and Go (`go/harness`). The examples whose headers have no `kid` expect `key_not_found`; their signature bytes are checked by `rfc_signatures_match_when_kid_is_absent` in each language. `testvectors/oauth/` is the M1 contract and `testvectors/oidc/` is the M2 contract for the Rust `oauth` crate (ADR 0005 / ADR 0006). Unit tests are not a substitute for those suites; `docs/rfc-conformance.md` says so.
 - `cargo test` does start the `oauth-http` e2e harness in-process; `cargo run -p oauth-http` is the interactive demo. There is still no production deployment.
 - `docs/threat-model.md` is not in the repository.

@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod client_auth;
 pub mod code;
 pub mod denylist;
 pub mod dpop;
@@ -15,6 +16,7 @@ pub mod keyring;
 pub mod par;
 pub mod pkce;
 pub mod refresh;
+pub mod request_object;
 pub mod scim;
 pub mod server;
 pub mod token;
@@ -22,11 +24,13 @@ pub mod totp;
 pub mod users;
 pub mod webauthn_mfa;
 
-pub use client::{Client, ClientRegistry};
+pub use client::{Client, ClientRegistry, TokenEndpointAuth};
+pub use client_auth::CLIENT_ASSERTION_TYPE_JWT_BEARER;
 pub use error::OAuthError;
 pub use id_token::{at_hash_eddsa, scope_has_openid};
 pub use server::{
-    AdminError, AuthorizationServer, AuthorizationSuccess, AuthorizeRequest, DynamicClientRequest,
+    AdminError, AuthorizationServer, AuthorizationSuccess, AuthorizeRequest, ClientAssertion,
+    DynamicClientRequest,
     DynamicClientSuccess, Introspection, LoginSubject, ParSuccess, PendingAuthorization,
     ServerConfig, TokenRequest, TokenSuccess, TokenTypeHint, TotpEnrollment, UserInfo, UserSummary,
     DEMO_ADMIN_TOKEN,

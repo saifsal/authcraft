@@ -10,7 +10,8 @@ use jose::signing::SigningKey;
 use jose::verify::{self, Policy};
 use ring::rand::{SecureRandom, SystemRandom};
 
-use crate::client::{Client, ClientRegistry};
+use crate::client::{Client, ClientRegistry, TokenEndpointAuth};
+use crate::client_auth::{self, ClientAssertionJtiCache, CLIENT_ASSERTION_TYPE_JWT_BEARER};
 use crate::code::{AuthorizationCode, CodeStore, DEFAULT_CODE_TTL_SECS};
 use crate::denylist::JtiDenylist;
 use crate::dpop::{self, DpopJtiCache};
@@ -19,6 +20,7 @@ use crate::id_token::{self, IdTokenClaims};
 use crate::keyring::{Keyring, DEFAULT_VERIFY_GRACE_SECS};
 use crate::par::{ParRecord, ParStore, DEFAULT_PAR_TTL_SECS};
 use crate::pkce::{self, require_s256_method};
+use crate::request_object;
 use crate::refresh::{RefreshStore, DEFAULT_REFRESH_TOKEN_TTL_SECS};
 use crate::token::{self, TokenClaims, DEFAULT_ACCESS_TOKEN_TTL_SECS};
 use crate::scim::{self, ScimUser};
@@ -49,6 +51,9 @@ pub struct ServerConfig {
     pub rp_origin: String,
     /// Bearer token for `/admin` and SCIM (ADR 0011). Empty disables admin.
     pub admin_token: String,
+    /// When true, client assertions must carry header
+    /// `typ: client-authentication+jwt` (ADR 0014 B3).
+    pub require_client_assertion_typ: bool,
 }
 
 /// Published demo admin bearer token (educational only).
@@ -74,6 +79,7 @@ impl ServerConfig {
             rp_id,
             rp_origin,
             admin_token: String::new(),
+            require_client_assertion_typ: false,
         }
     }
 }
@@ -92,12 +98,17 @@ pub struct TotpEnrollment {
     pub otpauth_uri: String,
 }
 
-/// RFC 7591 dynamic client registration request (public clients only).
+/// RFC 7591 dynamic client registration request (ADR 0011 B2 / ADR 0014).
 #[derive(Debug, Clone)]
 pub struct DynamicClientRequest {
     pub redirect_uris: Vec<String>,
     pub client_name: Option<String>,
+    /// `none` (default) or `private_key_jwt`.
     pub token_endpoint_auth_method: Option<String>,
+    /// Inline public JWKS document; required for `private_key_jwt` only.
+    pub jwks: Option<String>,
+    /// RFC 9101 §10.5; requires `private_key_jwt` (ADR 0015 B2).
+    pub require_signed_request_object: bool,
 }
 
 /// RFC 7591 registration response fields.
@@ -106,6 +117,8 @@ pub struct DynamicClientSuccess {
     pub client_id: String,
     pub redirect_uris: Vec<String>,
     pub client_name: Option<String>,
+    pub token_endpoint_auth_method: &'static str,
+    pub require_signed_request_object: bool,
 }
 
 /// Validated authorize request awaiting resource-owner authentication.
@@ -172,6 +185,18 @@ pub struct AuthorizeRequest {
     pub nonce: Option<String>,
     /// When set, other authorize fields are loaded from the PAR store (ADR 0009).
     pub request_uri: Option<String>,
+    /// RFC 9101 request object (JAR, ADR 0015). When set, the other authorize
+    /// fields except `client_id` are taken from its signed claims.
+    pub request: Option<String>,
+}
+
+/// RFC 7523 client assertion parameters sent to a back-channel endpoint
+/// (`/par`, `/revoke`) by a `private_key_jwt` client (ADR 0014). Public
+/// clients leave both fields `None`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientAssertion {
+    pub client_assertion_type: Option<String>,
+    pub client_assertion: Option<String>,
 }
 
 /// Token form parameters.
@@ -183,6 +208,10 @@ pub struct TokenRequest {
     pub client_id: String,
     pub code_verifier: String,
     pub refresh_token: String,
+    /// RFC 7523 `client_assertion_type` (confidential clients, ADR 0014).
+    pub client_assertion_type: Option<String>,
+    /// RFC 7523 `client_assertion` JWT (confidential clients, ADR 0014).
+    pub client_assertion: Option<String>,
 }
 
 /// UserInfo response claims.
@@ -286,6 +315,7 @@ pub struct AuthorizationServer {
     keys: Mutex<Keyring>,
     par: Mutex<ParStore>,
     dpop_jtis: Mutex<DpopJtiCache>,
+    client_assertion_jtis: Mutex<ClientAssertionJtiCache>,
     /// Current AS-issued DPoP nonce (RFC 9449).
     dpop_nonce: Mutex<String>,
     users: Mutex<UserStore>,
@@ -306,6 +336,7 @@ impl AuthorizationServer {
             keys: Mutex::new(Keyring::from_signing_key(signing, grace)),
             par: Mutex::new(ParStore::new()),
             dpop_jtis: Mutex::new(DpopJtiCache::new()),
+            client_assertion_jtis: Mutex::new(ClientAssertionJtiCache::new()),
             dpop_nonce: Mutex::new(String::new()),
             users: Mutex::new(UserStore::new()),
             webauthn,
@@ -350,20 +381,79 @@ impl AuthorizationServer {
             .cloned()
     }
 
+    /// Back-channel client authentication at `/token`, `/par`, `/revoke` (ADR 0014).
+    ///
+    /// Public clients must not send a client assertion. `private_key_jwt`
+    /// clients must send a valid, unused RFC 7523 assertion. Runs before any
+    /// code, refresh token, or DPoP proof is consumed.
+    fn authenticate_client(
+        &self,
+        client_id: &str,
+        assertion_type: Option<&str>,
+        assertion: Option<&str>,
+        now: i64,
+    ) -> Result<Client, OAuthError> {
+        let client = self.lookup_client(client_id)?;
+        match &client.token_endpoint_auth {
+            TokenEndpointAuth::None => {
+                if assertion_type.is_some() || assertion.is_some() {
+                    return Err(OAuthError::InvalidClient);
+                }
+            }
+            TokenEndpointAuth::PrivateKeyJwt { jwks } => {
+                if assertion_type != Some(CLIENT_ASSERTION_TYPE_JWT_BEARER) {
+                    return Err(OAuthError::InvalidClient);
+                }
+                let assertion = assertion
+                    .filter(|a| !a.is_empty())
+                    .ok_or(OAuthError::InvalidClient)?;
+                let mut cache = self
+                    .client_assertion_jtis
+                    .lock()
+                    .map_err(|_| OAuthError::ServerError)?;
+                client_auth::verify_client_assertion(
+                    assertion,
+                    &client.client_id,
+                    jwks,
+                    &self.config.issuer,
+                    now,
+                    self.config.require_client_assertion_typ,
+                    &mut cache,
+                )?;
+            }
+        }
+        Ok(client)
+    }
+
+    fn validate_client_metadata(client: &Client) -> bool {
+        match &client.token_endpoint_auth {
+            // A public client has no keys to sign request objects with and
+            // cannot authenticate to the introspection endpoint.
+            TokenEndpointAuth::None => {
+                !client.require_signed_request_object && !client.resource_server
+            }
+            TokenEndpointAuth::PrivateKeyJwt { jwks } => client_auth::parse_client_jwks(jwks).is_ok(),
+        }
+    }
+
     /// List registered clients (admin).
     pub fn list_clients(&self, admin_token: Option<&str>) -> Result<Vec<Client>, AdminError> {
         self.require_admin(admin_token)?;
         Ok(self.clients.lock().expect("clients lock").list().to_vec())
     }
 
-    /// Create a public client (admin).
+    /// Create a client (admin). A `private_key_jwt` client needs a non-empty JWKS.
+    /// A resource server (ADR 0016) may have no redirect URIs.
     pub fn create_client(
         &self,
         admin_token: Option<&str>,
         client: Client,
     ) -> Result<Client, AdminError> {
         self.require_admin(admin_token)?;
-        if client.client_id.trim().is_empty() || client.redirect_uris.is_empty() {
+        if client.client_id.trim().is_empty()
+            || (client.redirect_uris.is_empty() && !client.resource_server)
+            || !Self::validate_client_metadata(&client)
+        {
             return Err(AdminError::InvalidRequest);
         }
         let mut reg = self.clients.lock().expect("clients lock");
@@ -684,7 +774,7 @@ impl AuthorizationServer {
     pub fn openid_configuration(&self) -> String {
         let iss = token::json_escape(&self.config.issuer);
         format!(
-            r#"{{"issuer":"{iss}","authorization_endpoint":"{iss}/authorize","token_endpoint":"{iss}/token","userinfo_endpoint":"{iss}/userinfo","revocation_endpoint":"{iss}/revoke","introspection_endpoint":"{iss}/introspect","registration_endpoint":"{iss}/register","pushed_authorization_request_endpoint":"{iss}/par","require_pushed_authorization_requests":{require_par},"authorization_response_iss_parameter_supported":true,"dpop_signing_alg_values_supported":["EdDSA"],"jwks_uri":"{iss}/.well-known/jwks.json","response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["EdDSA"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none"],"scopes_supported":["openid","profile","email"]}}"#,
+            r#"{{"issuer":"{iss}","authorization_endpoint":"{iss}/authorize","token_endpoint":"{iss}/token","userinfo_endpoint":"{iss}/userinfo","revocation_endpoint":"{iss}/revoke","introspection_endpoint":"{iss}/introspect","registration_endpoint":"{iss}/register","pushed_authorization_request_endpoint":"{iss}/par","require_pushed_authorization_requests":{require_par},"authorization_response_iss_parameter_supported":true,"request_parameter_supported":true,"request_uri_parameter_supported":false,"request_object_signing_alg_values_supported":["EdDSA","ES256"],"dpop_signing_alg_values_supported":["EdDSA"],"jwks_uri":"{iss}/.well-known/jwks.json","response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["EdDSA"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none","private_key_jwt"],"token_endpoint_auth_signing_alg_values_supported":["EdDSA","ES256"],"revocation_endpoint_auth_methods_supported":["none","private_key_jwt"],"introspection_endpoint_auth_methods_supported":["private_key_jwt"],"scopes_supported":["openid","profile","email"]}}"#,
             require_par = if self.config.require_par {
                 "true"
             } else {
@@ -693,7 +783,8 @@ impl AuthorizationServer {
         )
     }
 
-    /// RFC 7591 dynamic registration for public clients (ADR 0011 B2).
+    /// RFC 7591 dynamic registration (ADR 0011 B2). `private_key_jwt` clients
+    /// supply an inline `jwks` (ADR 0014); `jwks_uri` is not supported.
     pub fn register_client(
         &self,
         req: &DynamicClientRequest,
@@ -703,17 +794,28 @@ impl AuthorizationServer {
         {
             return Err(OAuthError::InvalidRequest);
         }
-        if let Some(method) = &req.token_endpoint_auth_method {
-            if method != "none" {
-                return Err(OAuthError::InvalidRequest);
+        let token_endpoint_auth = match (req.token_endpoint_auth_method.as_deref(), &req.jwks) {
+            (None | Some("none"), None) => TokenEndpointAuth::None,
+            (Some("private_key_jwt"), Some(jwks)) => {
+                client_auth::parse_client_jwks(jwks)?;
+                TokenEndpointAuth::PrivateKeyJwt { jwks: jwks.clone() }
             }
-        }
+            _ => return Err(OAuthError::InvalidRequest),
+        };
+        let token_endpoint_auth_method = token_endpoint_auth.method();
         let client_id = Self::new_jti().map_err(|_| OAuthError::ServerError)?;
         let client = Client {
             client_id: client_id.clone(),
             redirect_uris: req.redirect_uris.clone(),
             client_name: req.client_name.clone(),
+            token_endpoint_auth,
+            require_signed_request_object: req.require_signed_request_object,
+            // RFC 7591 registration cannot grant the resource-server role.
+            resource_server: false,
         };
+        if !Self::validate_client_metadata(&client) {
+            return Err(OAuthError::InvalidRequest);
+        }
         if !self.clients.lock().expect("clients lock").insert(client) {
             return Err(OAuthError::ServerError);
         }
@@ -721,6 +823,8 @@ impl AuthorizationServer {
             client_id,
             redirect_uris: req.redirect_uris.clone(),
             client_name: req.client_name.clone(),
+            token_endpoint_auth_method,
+            require_signed_request_object: req.require_signed_request_object,
         })
     }
 
@@ -816,15 +920,79 @@ impl AuthorizationServer {
         Ok((Some(verified.jkt), Some(next)))
     }
 
-    /// Pushes authorize parameters and returns a one-time `request_uri` (ADR 0009).
-    pub fn push_authorization(
+    /// Rejects plain (unsigned) authorize parameters for a client registered
+    /// with `require_signed_request_object` (ADR 0015 B2). Unknown clients pass
+    /// here and fail later in [`Self::validate_authorize_params`].
+    fn check_signed_request_required(&self, req: &AuthorizeRequest) -> Result<(), OAuthError> {
+        if req.request.is_some() {
+            return Ok(());
+        }
+        match self.lookup_client(&req.client_id) {
+            Ok(client) if client.require_signed_request_object => Err(OAuthError::InvalidRequest),
+            _ => Ok(()),
+        }
+    }
+
+    /// Replaces authorize parameters with the claims of a verified RFC 9101
+    /// request object (ADR 0015). Without `request`, returns `req` unchanged.
+    fn expand_request_object(
         &self,
         req: &AuthorizeRequest,
         now: i64,
+    ) -> Result<AuthorizeRequest, OAuthError> {
+        let Some(jwt) = req.request.as_deref() else {
+            return Ok(req.clone());
+        };
+        if req.request_uri.is_some() || jwt.is_empty() {
+            return Err(OAuthError::InvalidRequest);
+        }
+        let client = self.lookup_client(&req.client_id)?;
+        // Only clients with a registered JWKS can sign request objects.
+        let TokenEndpointAuth::PrivateKeyJwt { jwks } = &client.token_endpoint_auth else {
+            return Err(OAuthError::InvalidRequestObject);
+        };
+        let p = request_object::verify_request_object(
+            jwt,
+            &req.client_id,
+            jwks,
+            &self.config.issuer,
+            now,
+        )?;
+        Ok(AuthorizeRequest {
+            response_type: p.response_type.unwrap_or_default(),
+            client_id: req.client_id.clone(),
+            redirect_uri: p.redirect_uri.unwrap_or_default(),
+            code_challenge: p.code_challenge.unwrap_or_default(),
+            code_challenge_method: p.code_challenge_method.unwrap_or_default(),
+            state: p.state,
+            scope: p.scope,
+            nonce: p.nonce,
+            request_uri: None,
+            request: None,
+        })
+    }
+
+    /// Pushes authorize parameters and returns a one-time `request_uri` (ADR 0009).
+    ///
+    /// `private_key_jwt` clients authenticate with `client_auth` (RFC 9126 §2,
+    /// ADR 0014) before the parameters are validated.
+    pub fn push_authorization(
+        &self,
+        req: &AuthorizeRequest,
+        client_auth: &ClientAssertion,
+        now: i64,
     ) -> Result<ParSuccess, OAuthError> {
+        self.authenticate_client(
+            &req.client_id,
+            client_auth.client_assertion_type.as_deref(),
+            client_auth.client_assertion.as_deref(),
+            now,
+        )?;
         if req.request_uri.is_some() {
             return Err(OAuthError::InvalidRequest);
         }
+        self.check_signed_request_required(req)?;
+        let req = &self.expand_request_object(req, now)?;
         let pending = self.validate_authorize_params(req)?;
         let record = ParRecord {
             client_id: req.client_id.clone(),
@@ -852,7 +1020,7 @@ impl AuthorizationServer {
         now: i64,
     ) -> Result<PendingAuthorization, OAuthError> {
         if let Some(uri) = req.request_uri.as_deref() {
-            if uri.is_empty() {
+            if uri.is_empty() || req.request.is_some() {
                 return Err(OAuthError::InvalidRequest);
             }
             let mut store = self.par.lock().map_err(|_| OAuthError::ServerError)?;
@@ -871,13 +1039,16 @@ impl AuthorizationServer {
                 scope: record.scope,
                 nonce: record.nonce,
                 request_uri: None,
+                request: None,
             };
             return self.validate_authorize_params(&expanded);
         }
         if self.config.require_par {
             return Err(OAuthError::InvalidRequest);
         }
-        self.validate_authorize_params(req)
+        self.check_signed_request_required(req)?;
+        let req = self.expand_request_object(req, now)?;
+        self.validate_authorize_params(&req)
     }
 
     fn validate_authorize_params(
@@ -975,7 +1146,12 @@ impl AuthorizationServer {
         dpop_proof: Option<&str>,
         token_htu: &str,
     ) -> Result<TokenSuccess, OAuthError> {
-        self.lookup_client(&req.client_id)?;
+        self.authenticate_client(
+            &req.client_id,
+            req.client_assertion_type.as_deref(),
+            req.client_assertion.as_deref(),
+            now,
+        )?;
 
         // DPoP (including nonce challenge) before redeem so `use_dpop_nonce`
         // does not consume the authorization code.
@@ -1054,7 +1230,12 @@ impl AuthorizationServer {
         dpop_proof: Option<&str>,
         token_htu: &str,
     ) -> Result<TokenSuccess, OAuthError> {
-        self.lookup_client(&req.client_id)?;
+        self.authenticate_client(
+            &req.client_id,
+            req.client_assertion_type.as_deref(),
+            req.client_assertion.as_deref(),
+            now,
+        )?;
         if req.refresh_token.is_empty() {
             return Err(OAuthError::InvalidRequest);
         }
@@ -1159,9 +1340,16 @@ impl AuthorizationServer {
         token: &str,
         hint: TokenTypeHint,
         client_id: &str,
+        client_auth: &ClientAssertion,
         now: i64,
     ) -> Result<(), OAuthError> {
-        let _ = self.lookup_client(client_id)?;
+        // RFC 7009 §2.1: confidential clients authenticate (ADR 0014).
+        self.authenticate_client(
+            client_id,
+            client_auth.client_assertion_type.as_deref(),
+            client_auth.client_assertion.as_deref(),
+            now,
+        )?;
         if token.is_empty() {
             return Ok(());
         }
@@ -1200,8 +1388,41 @@ impl AuthorizationServer {
         Ok(())
     }
 
-    /// RFC 7662 introspection (no client auth in this demo).
+    /// RFC 7662 introspection (ADR 0016).
+    ///
+    /// The caller must authenticate as a `private_key_jwt` client. A client
+    /// flagged `resource_server` sees any token; any other client sees only
+    /// tokens issued to itself, and every other token reads as inactive.
     pub fn introspect(
+        &self,
+        token: &str,
+        hint: TokenTypeHint,
+        caller_client_id: &str,
+        client_auth: &ClientAssertion,
+        now: i64,
+    ) -> Result<Introspection, OAuthError> {
+        let caller = self.authenticate_client(
+            caller_client_id,
+            client_auth.client_assertion_type.as_deref(),
+            client_auth.client_assertion.as_deref(),
+            now,
+        )?;
+        if caller.token_endpoint_auth == TokenEndpointAuth::None {
+            // Public clients cannot authenticate (RFC 7662 §2.1).
+            return Err(OAuthError::InvalidClient);
+        }
+        let info = self.introspect_token(token, hint, now)?;
+        if info.active
+            && !caller.resource_server
+            && info.client_id.as_deref() != Some(caller.client_id.as_str())
+        {
+            return Ok(Introspection::inactive());
+        }
+        Ok(info)
+    }
+
+    /// Token state lookup behind [`Self::introspect`], without caller checks.
+    fn introspect_token(
         &self,
         token: &str,
         hint: TokenTypeHint,
@@ -1286,6 +1507,7 @@ mod tests {
             scope: Some("read".into()),
             nonce: None,
                     request_uri: None,
+                    request: None,
         }, 1_000)
         .unwrap()
     }
@@ -1310,6 +1532,8 @@ mod tests {
                     client_id: "spa".into(),
                     code_verifier: verifier,
                     refresh_token: String::new(),
+                    client_assertion_type: None,
+                    client_assertion: None,
                 },
                 1_001, None, "https://auth.example/token")
             .unwrap();
@@ -1352,6 +1576,7 @@ mod tests {
                 scope: Some("openid profile".into()),
                 nonce: Some("n-0S6_WzA2Mj".into()),
                         request_uri: None,
+                        request: None,
         }, 1_000)
             .unwrap();
         let issued = srv
@@ -1374,6 +1599,8 @@ mod tests {
                     client_id: "spa".into(),
                     code_verifier: verifier,
                     refresh_token: String::new(),
+                    client_assertion_type: None,
+                    client_assertion: None,
                 },
                 1_001, None, "https://auth.example/token")
             .unwrap();
@@ -1424,6 +1651,7 @@ mod tests {
             scope: Some("openid".into()),
             nonce: None,
                     request_uri: None,
+                    request: None,
         }, 1_000);
         assert_eq!(err, Err(OAuthError::InvalidRequest));
     }
@@ -1444,6 +1672,8 @@ mod tests {
             client_id: "spa".into(),
             code_verifier: verifier,
             refresh_token: String::new(),
+            client_assertion_type: None,
+            client_assertion: None,
         };
         srv.exchange_token(&req, 1_001, None, "https://auth.example/token").unwrap();
         assert!(matches!(
@@ -1470,6 +1700,8 @@ mod tests {
                     client_id: "spa".into(),
                     code_verifier: verifier,
                     refresh_token: String::new(),
+                    client_assertion_type: None,
+                    client_assertion: None,
                 },
                 1_001, None, "https://auth.example/token")
             .unwrap();
@@ -1483,6 +1715,8 @@ mod tests {
                     client_id: "spa".into(),
                     code_verifier: String::new(),
                     refresh_token: rt.clone(),
+                    client_assertion_type: None,
+                    client_assertion: None,
                 },
                 1_002, None, "https://auth.example/token")
             .unwrap();
@@ -1497,6 +1731,8 @@ mod tests {
                     client_id: "spa".into(),
                     code_verifier: String::new(),
                     refresh_token: rt,
+                    client_assertion_type: None,
+                    client_assertion: None,
                 },
                 1_003, None, "https://auth.example/token"),
             Err(OAuthError::InvalidGrant)
@@ -1517,6 +1753,7 @@ mod tests {
                 scope: None,
                 nonce: None,
                 request_uri: None,
+                request: None,
             },
             1_000,
         );
@@ -1539,7 +1776,9 @@ mod tests {
                     scope: Some("read".into()),
                     nonce: None,
                     request_uri: None,
+                    request: None,
                 },
+                &ClientAssertion::default(),
                 1_000,
             )
             .unwrap();
@@ -1556,6 +1795,7 @@ mod tests {
                     scope: None,
                     nonce: None,
                     request_uri: Some(pushed.request_uri.clone()),
+                    request: None,
                 },
                 1_001,
             )
@@ -1573,6 +1813,7 @@ mod tests {
                     scope: None,
                     nonce: None,
                     request_uri: Some(pushed.request_uri),
+                    request: None,
                 },
                 1_002,
             ),
@@ -1606,6 +1847,7 @@ mod tests {
                     scope: None,
                     nonce: None,
                     request_uri: None,
+                    request: None,
                 },
                 1_000,
             ),
@@ -1623,7 +1865,9 @@ mod tests {
                     scope: None,
                     nonce: None,
                     request_uri: None,
+                    request: None,
                 },
+                &ClientAssertion::default(),
                 1_000,
             )
             .unwrap();
@@ -1639,6 +1883,7 @@ mod tests {
                     scope: None,
                     nonce: None,
                     request_uri: Some(pushed.request_uri),
+                    request: None,
                 },
                 1_001,
             )
@@ -1662,6 +1907,8 @@ mod tests {
                     client_id: "spa".into(),
                     code_verifier: "b".repeat(43),
                     refresh_token: String::new(),
+                    client_assertion_type: None,
+                    client_assertion: None,
                 },
                 1_001, None, "https://auth.example/token"),
             Err(OAuthError::InvalidGrant)
@@ -1686,22 +1933,24 @@ mod tests {
                     client_id: "spa".into(),
                     code_verifier: verifier,
                     refresh_token: String::new(),
+                    client_assertion_type: None,
+                    client_assertion: None,
                 },
                 1_001, None, "https://auth.example/token")
             .unwrap();
         assert!(srv
-            .introspect(&tok.access_token, TokenTypeHint::AccessToken, 1_001)
+            .introspect_token(&tok.access_token, TokenTypeHint::AccessToken, 1_001)
             .unwrap()
             .active);
         srv.revoke(
             &tok.access_token,
             TokenTypeHint::AccessToken,
-            "spa",
+            "spa", &ClientAssertion::default(),
             1_001,
         )
         .unwrap();
         assert!(!srv
-            .introspect(&tok.access_token, TokenTypeHint::AccessToken, 1_001)
+            .introspect_token(&tok.access_token, TokenTypeHint::AccessToken, 1_001)
             .unwrap()
             .active);
         assert!(matches!(
@@ -1728,6 +1977,8 @@ mod tests {
                     client_id: "spa".into(),
                     code_verifier: verifier,
                     refresh_token: String::new(),
+                    client_assertion_type: None,
+                    client_assertion: None,
                 },
                 1_001, None, "https://auth.example/token")
             .unwrap();
@@ -1763,6 +2014,8 @@ mod tests {
                     client_id: "spa".into(),
                     code_verifier: verifier2,
                     refresh_token: String::new(),
+                    client_assertion_type: None,
+                    client_assertion: None,
                 },
                 1_004, None, "https://auth.example/token")
             .unwrap();
@@ -1802,6 +2055,7 @@ mod tests {
                 scope: Some("read".into()),
                 nonce: None,
                         request_uri: None,
+                        request: None,
         }, 1_000)
             .unwrap();
         p3.code_challenge = pkce::challenge_s256(&v).unwrap();
@@ -1817,6 +2071,8 @@ mod tests {
                     client_id: "spa".into(),
                     code_verifier: v,
                     refresh_token: String::new(),
+                    client_assertion_type: None,
+                    client_assertion: None,
                 },
                 2_001, None, "https://auth.example/token")
             .unwrap();
@@ -1910,6 +2166,8 @@ mod tests {
                 client_id: "spa".into(),
                 code_verifier: verifier,
                 refresh_token: String::new(),
+                client_assertion_type: None,
+                client_assertion: None,
             },
             1_001,
             "https://auth.example/token",
@@ -1968,6 +2226,8 @@ mod tests {
                 client_id: "spa".into(),
                 code_verifier: verifier,
                 refresh_token: String::new(),
+                client_assertion_type: None,
+                client_assertion: None,
             },
             1_001,
             "https://auth.example/token",
@@ -1984,6 +2244,8 @@ mod tests {
                 client_id: "spa".into(),
                 code_verifier: String::new(),
                 refresh_token: rt,
+                client_assertion_type: None,
+                client_assertion: None,
             },
             1_001,
             "https://auth.example/token",
@@ -2012,14 +2274,16 @@ mod tests {
                     client_id: "spa".into(),
                     code_verifier: verifier,
                     refresh_token: String::new(),
+                    client_assertion_type: None,
+                    client_assertion: None,
                 },
                 1_001, None, "https://auth.example/token")
             .unwrap();
         let rt = tok.refresh_token.unwrap();
-        srv.revoke(&rt, TokenTypeHint::RefreshToken, "spa", 1_001)
+        srv.revoke(&rt, TokenTypeHint::RefreshToken, "spa", &ClientAssertion::default(), 1_001)
             .unwrap();
         assert!(!srv
-            .introspect(&rt, TokenTypeHint::RefreshToken, 1_001)
+            .introspect_token(&rt, TokenTypeHint::RefreshToken, 1_001)
             .unwrap()
             .active);
         assert!(matches!(
@@ -2031,9 +2295,174 @@ mod tests {
                     client_id: "spa".into(),
                     code_verifier: String::new(),
                     refresh_token: rt,
+                    client_assertion_type: None,
+                    client_assertion: None,
                 },
                 1_002, None, "https://auth.example/token"),
             Err(OAuthError::InvalidGrant)
         ));
+    }
+
+    fn confidential_server() -> (AuthorizationServer, SigningKey) {
+        let client_key = generate_signing_key(Alg::EdDSA).unwrap();
+        let kid = client_key.public.thumbprint();
+        let canonical = client_key.public.canonical_json();
+        let jwks = format!(r#"{{"keys":[{{"kid":"{kid}",{}]}}"#, &canonical[1..]);
+        let srv = AuthorizationServer::new(
+            ServerConfig::new("https://auth.example", "api"),
+            vec![Client::private_key_jwt(
+                "svc",
+                vec!["https://svc.example/cb".into()],
+                jwks,
+            )],
+            generate_signing_key(Alg::EdDSA).unwrap(),
+        );
+        (srv, client_key)
+    }
+
+    fn client_assertion(key: &SigningKey, aud: &str, jti: &str, exp: i64) -> String {
+        let kid = key.public.thumbprint();
+        let header = format!(r#"{{"alg":"EdDSA","kid":"{kid}"}}"#);
+        let payload =
+            format!(r#"{{"iss":"svc","sub":"svc","aud":"{aud}","jti":"{jti}","exp":{exp}}}"#);
+        jose::signing::sign_compact(Alg::EdDSA, &key.pkcs8, header.as_bytes(), payload.as_bytes())
+            .unwrap()
+    }
+
+    #[test]
+    fn failed_client_auth_does_not_consume_code_and_refresh_requires_auth() {
+        let (srv, key) = confidential_server();
+        let verifier = "c".repeat(43);
+        let pending = srv
+            .begin_authorize(
+                &AuthorizeRequest {
+                    response_type: "code".into(),
+                    client_id: "svc".into(),
+                    redirect_uri: "https://svc.example/cb".into(),
+                    code_challenge: pkce::challenge_s256(&verifier).unwrap(),
+                    code_challenge_method: "S256".into(),
+                    state: None,
+                    scope: Some("read".into()),
+                    nonce: None,
+                    request_uri: None,
+                    request: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let code = srv
+            .finish_authorize(pending, &LoginSubject::new("alice"), 1_000)
+            .unwrap()
+            .code;
+        let req = |assertion: Option<String>, grant: &str, refresh: String| TokenRequest {
+            grant_type: grant.into(),
+            code: code.clone(),
+            redirect_uri: "https://svc.example/cb".into(),
+            client_id: "svc".into(),
+            code_verifier: verifier.clone(),
+            refresh_token: refresh,
+            client_assertion_type: assertion
+                .as_ref()
+                .map(|_| CLIENT_ASSERTION_TYPE_JWT_BEARER.to_owned()),
+            client_assertion: assertion,
+        };
+        let htu = "https://auth.example/token";
+
+        let bad = client_assertion(&key, htu, "j0", 1_060);
+        assert_eq!(
+            srv.exchange_token(&req(Some(bad), "authorization_code", String::new()), 1_001, None, htu),
+            Err(OAuthError::InvalidClient)
+        );
+        let good = client_assertion(&key, "https://auth.example", "j1", 1_060);
+        let tok = srv
+            .exchange_token(&req(Some(good), "authorization_code", String::new()), 1_001, None, htu)
+            .unwrap();
+        let rt = tok.refresh_token.unwrap();
+
+        assert_eq!(
+            srv.exchange_token(&req(None, "refresh_token", rt.clone()), 1_002, None, htu),
+            Err(OAuthError::InvalidClient)
+        );
+        let good2 = client_assertion(&key, "https://auth.example", "j2", 1_060);
+        let rt = srv
+            .exchange_token(&req(Some(good2), "refresh_token", rt), 1_002, None, htu)
+            .unwrap()
+            .refresh_token
+            .unwrap();
+
+        // RFC 7009: revocation needs client authentication too.
+        assert_eq!(
+            srv.revoke(&rt, TokenTypeHint::RefreshToken, "svc", &ClientAssertion::default(), 1_003),
+            Err(OAuthError::InvalidClient)
+        );
+        assert!(srv.introspect_token(&rt, TokenTypeHint::RefreshToken, 1_003).unwrap().active);
+        let auth = ClientAssertion {
+            client_assertion_type: Some(CLIENT_ASSERTION_TYPE_JWT_BEARER.into()),
+            client_assertion: Some(client_assertion(&key, "https://auth.example", "j3", 1_060)),
+        };
+        srv.revoke(&rt, TokenTypeHint::RefreshToken, "svc", &auth, 1_003)
+            .unwrap();
+        assert!(!srv.introspect_token(&rt, TokenTypeHint::RefreshToken, 1_003).unwrap().active);
+    }
+
+    #[test]
+    fn discovery_and_registration_advertise_private_key_jwt() {
+        let srv = server();
+        let doc = srv.openid_configuration();
+        assert!(doc.contains(r#""token_endpoint_auth_methods_supported":["none","private_key_jwt"]"#));
+        assert!(doc.contains(r#""introspection_endpoint_auth_methods_supported":["private_key_jwt"]"#));
+        let (_, key) = confidential_server();
+        let kid = key.public.thumbprint();
+        let jwks = format!(r#"{{"keys":[{{"kid":"{kid}",{}]}}"#, &key.public.canonical_json()[1..]);
+        let ok = srv
+            .register_client(&DynamicClientRequest {
+                redirect_uris: vec!["https://dyn.example/cb".into()],
+                client_name: None,
+                token_endpoint_auth_method: Some("private_key_jwt".into()),
+                jwks: Some(jwks.clone()),
+                require_signed_request_object: false,
+            })
+            .unwrap();
+        assert_eq!(ok.token_endpoint_auth_method, "private_key_jwt");
+        assert_eq!(
+            srv.register_client(&DynamicClientRequest {
+                redirect_uris: vec!["https://dyn.example/cb".into()],
+                client_name: None,
+                token_endpoint_auth_method: None,
+                jwks: Some(jwks),
+                require_signed_request_object: false,
+            }),
+            Err(OAuthError::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn admin_resource_server_rules() {
+        let mut cfg = ServerConfig::new("https://auth.example", "api");
+        cfg.admin_token = DEMO_ADMIN_TOKEN.into();
+        let srv = AuthorizationServer::new(cfg, Vec::new(), generate_signing_key(Alg::EdDSA).unwrap());
+        let (_, key) = confidential_server();
+        let jwks = format!(
+            r#"{{"keys":[{{"kid":"{}",{}]}}"#,
+            key.public.thumbprint(),
+            &key.public.canonical_json()[1..]
+        );
+        let admin = Some(DEMO_ADMIN_TOKEN);
+        // A resource server needs keys, but no redirect URIs.
+        assert_eq!(
+            srv.create_client(admin, Client { resource_server: true, ..Client::new("rs0", Vec::new()) }),
+            Err(AdminError::InvalidRequest)
+        );
+        assert!(srv
+            .create_client(
+                admin,
+                Client { resource_server: true, ..Client::private_key_jwt("rs", Vec::new(), jwks.clone()) },
+            )
+            .is_ok());
+        // Ordinary clients still need a redirect URI.
+        assert_eq!(
+            srv.create_client(admin, Client::private_key_jwt("c", Vec::new(), jwks)),
+            Err(AdminError::InvalidRequest)
+        );
     }
 }

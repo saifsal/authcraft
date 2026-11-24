@@ -78,7 +78,7 @@ Profile: [ADR 0008](adr/0008-token-lifecycle.md). Narrative: [oauth-m3.md](oauth
 |---|---|---|
 | RFC 6749 §6 | `refresh_token` grant; rotation; reuse → `invalid_grant` | `testvectors/token/` + `oauth` tests |
 | RFC 7009 | `POST /revoke`; refresh family / access `jti` denylist | `AuthorizationServer::revoke` + vectors |
-| RFC 7662 | `POST /introspect` (`active` + claims); no client auth (demo) | `AuthorizationServer::introspect` |
+| RFC 7662 | `POST /introspect` (`active` + claims); `private_key_jwt` callers, own tokens only unless `resource_server` (ADR 0016) | `testvectors/introspect/` + `AuthorizationServer::introspect` |
 | JOSE / JWKS | Multi-key JWKS after `rotate_signing_key`; grace prune | `oauth::keyring` + server tests |
 
 ## M4 hardening
@@ -91,6 +91,9 @@ Profile: [ADR 0009](adr/0009-hardening-par-dpop.md). Narrative: [oauth-m4.md](oa
 | RFC 9449 | Optional DPoP; `cnf.jkt`; UserInfo proof when bound; DPoP-bound refresh; AS `DPoP-Nonce` | `testvectors/dpop/` + `oauth::dpop` / refresh `dpop_jkt` |
 | RFC 9207 | `iss` on authorize success redirect; discovery flag | `AuthorizationSuccess.iss` + e2e |
 | RFC 9700 | BCP mapped to done/partial/open | [rfc-9700-checklist.md](rfc-9700-checklist.md) |
+| RFC 7523 §2.2 / OIDC Core §9 | `private_key_jwt` client auth at `/token`, `/par`, `/revoke`; `aud` = issuer; single-use `jti`; foreign `typ` refused; `invalid_client` | `testvectors/client_auth/` + `oauth::client_auth` (ADR 0014) |
+| RFC 9101 | Signed `request` by value at `/authorize` and `/par`; `typ` `oauth-authz-req+jwt`; signed claims only; `invalid_request_object` | `testvectors/jar/` + `oauth::request_object` (ADR 0015) |
+| RFC 7523 / RFC 9101 JWT layer (Go) | Assertions and request objects in `client_auth/`, `jar/`, `introspect/` vectors re-verified with the Go verifier and a port of the claim/`typ` rules | `go/harness/oauth_jwt_test.go` |
 
 ## M5 authentication
 
@@ -133,8 +136,8 @@ Profile: [ADR 0013](adr/0013-assurance.md). Narrative: [oauth-m8.md](oauth-m8.md
 
 ## Other RFCs referenced by the project
 
-Remaining gaps called out in the RFC 9700 and OpenID checklists (mix-up `iss`,
-confidential clients, full OIDF suite in CI, etc.) stay operator/follow-on work.
+Remaining gaps called out in the RFC 9700 and OpenID checklists (`request_uri` fetch / JWE request objects, full OIDF suite in CI, etc.) stay
+operator/follow-on work.
 
 ## Checked-in RFC vectors
 

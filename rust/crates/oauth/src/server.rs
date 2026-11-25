@@ -10,11 +10,12 @@ use jose::signing::SigningKey;
 use jose::verify::{self, Policy};
 use ring::rand::{SecureRandom, SystemRandom};
 
-use crate::client::{Client, ClientRegistry, TokenEndpointAuth};
+use crate::client::{Client, ClientPolicy, ClientRegistry, TokenEndpointAuth};
 use crate::client_auth::{self, ClientAssertionJtiCache, CLIENT_ASSERTION_TYPE_JWT_BEARER};
 use crate::code::{AuthorizationCode, CodeStore, DEFAULT_CODE_TTL_SECS};
 use crate::denylist::JtiDenylist;
 use crate::dpop::{self, DpopJtiCache};
+use crate::mtls;
 use crate::error::OAuthError;
 use crate::id_token::{self, IdTokenClaims};
 use crate::keyring::{Keyring, DEFAULT_VERIFY_GRACE_SECS};
@@ -54,6 +55,12 @@ pub struct ServerConfig {
     /// When true, client assertions must carry header
     /// `typ: client-authentication+jwt` (ADR 0014 B3).
     pub require_client_assertion_typ: bool,
+    /// When true, every token request must be sender-constrained with DPoP
+    /// or a TLS client certificate (ADR 0018). Bearer-only requests fail.
+    pub require_sender_constrained_tokens: bool,
+    /// DER certificates of the CAs trusted for `tls_client_auth` client
+    /// certificates (RFC 8705 §2.1, ADR 0019). Empty disables the method.
+    pub tls_client_auth_trust_anchors: Vec<Vec<u8>>,
 }
 
 /// Published demo admin bearer token (educational only).
@@ -80,6 +87,8 @@ impl ServerConfig {
             rp_origin,
             admin_token: String::new(),
             require_client_assertion_typ: false,
+            require_sender_constrained_tokens: false,
+            tls_client_auth_trust_anchors: Vec::new(),
         }
     }
 }
@@ -99,7 +108,7 @@ pub struct TotpEnrollment {
 }
 
 /// RFC 7591 dynamic client registration request (ADR 0011 B2 / ADR 0014).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DynamicClientRequest {
     pub redirect_uris: Vec<String>,
     pub client_name: Option<String>,
@@ -109,6 +118,10 @@ pub struct DynamicClientRequest {
     pub jwks: Option<String>,
     /// RFC 9101 §10.5; requires `private_key_jwt` (ADR 0015 B2).
     pub require_signed_request_object: bool,
+    /// RFC 9126 / RFC 9449 / RFC 8705 enforcement metadata (ADR 0018).
+    pub policy: ClientPolicy,
+    /// `tls_client_auth` subject (RFC 8705 §2.1.2); only with that method.
+    pub tls_client_auth_subject: Option<mtls::TlsClientAuthSubject>,
 }
 
 /// RFC 7591 registration response fields.
@@ -119,6 +132,7 @@ pub struct DynamicClientSuccess {
     pub client_name: Option<String>,
     pub token_endpoint_auth_method: &'static str,
     pub require_signed_request_object: bool,
+    pub policy: ClientPolicy,
 }
 
 /// Validated authorize request awaiting resource-owner authentication.
@@ -190,13 +204,17 @@ pub struct AuthorizeRequest {
     pub request: Option<String>,
 }
 
-/// RFC 7523 client assertion parameters sent to a back-channel endpoint
-/// (`/par`, `/revoke`) by a `private_key_jwt` client (ADR 0014). Public
-/// clients leave both fields `None`.
+/// Client credentials presented to a back-channel endpoint (`/par`,
+/// `/revoke`, `/introspect`): an RFC 7523 assertion for `private_key_jwt`
+/// clients (ADR 0014) and/or the TLS client certificate for
+/// `self_signed_tls_client_auth` (ADR 0017). Public clients leave the
+/// assertion fields `None`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ClientAssertion {
+pub struct ClientCredentials {
     pub client_assertion_type: Option<String>,
     pub client_assertion: Option<String>,
+    /// DER bytes of the TLS client leaf certificate, if the connection had one.
+    pub tls_client_cert: Option<Vec<u8>>,
 }
 
 /// Token form parameters.
@@ -232,6 +250,10 @@ pub struct Introspection {
     pub exp: Option<i64>,
     pub iat: Option<i64>,
     pub token_type: Option<&'static str>,
+    /// `cnf.jkt` of a DPoP-bound token (RFC 9449 §6.2).
+    pub cnf_jkt: Option<String>,
+    /// `cnf.x5t#S256` of a certificate-bound token (RFC 8705 §3.2).
+    pub cnf_x5t_s256: Option<String>,
 }
 
 impl Introspection {
@@ -244,6 +266,8 @@ impl Introspection {
             exp: None,
             iat: None,
             token_type: None,
+            cnf_jkt: None,
+            cnf_x5t_s256: None,
         }
     }
 }
@@ -391,10 +415,36 @@ impl AuthorizationServer {
         client_id: &str,
         assertion_type: Option<&str>,
         assertion: Option<&str>,
+        tls_client_cert: Option<&[u8]>,
         now: i64,
     ) -> Result<Client, OAuthError> {
         let client = self.lookup_client(client_id)?;
         match &client.token_endpoint_auth {
+            TokenEndpointAuth::TlsClientAuth { subject } => {
+                if assertion_type.is_some() || assertion.is_some() {
+                    return Err(OAuthError::InvalidClient);
+                }
+                let cert = tls_client_cert.ok_or(OAuthError::InvalidClient)?;
+                mtls::verify_pki_client_cert(
+                    cert,
+                    &self.config.tls_client_auth_trust_anchors,
+                    subject,
+                    now,
+                )?;
+            }
+            TokenEndpointAuth::SelfSignedTlsClientAuth { cert_thumbprints } => {
+                // RFC 8705 §2.2: the certificate is the credential; mixing in
+                // an assertion is ambiguous and refused.
+                if assertion_type.is_some() || assertion.is_some() {
+                    return Err(OAuthError::InvalidClient);
+                }
+                let presented = tls_client_cert
+                    .map(mtls::cert_thumbprint)
+                    .ok_or(OAuthError::InvalidClient)?;
+                if !cert_thumbprints.contains(&presented) {
+                    return Err(OAuthError::InvalidClient);
+                }
+            }
             TokenEndpointAuth::None => {
                 if assertion_type.is_some() || assertion.is_some() {
                     return Err(OAuthError::InvalidClient);
@@ -425,8 +475,51 @@ impl AuthorizationServer {
         Ok(client)
     }
 
+    /// Enforces mandatory sender-constraint before anything is consumed
+    /// (ADR 0018): per-client `dpop_bound_access_tokens` and
+    /// `tls_client_certificate_bound_access_tokens`, and server-wide
+    /// `require_sender_constrained_tokens`.
+    fn check_sender_constraint(
+        &self,
+        client: &Client,
+        dpop_proof: Option<&str>,
+        tls_client_cert: Option<&[u8]>,
+    ) -> Result<(), OAuthError> {
+        let has_dpop = dpop_proof.is_some_and(|p| !p.is_empty());
+        let has_cert = tls_client_cert.is_some();
+        let p = &client.policy;
+        if p.dpop_bound_access_tokens && !has_dpop {
+            return Err(OAuthError::InvalidRequest);
+        }
+        // DPoP takes precedence over the certificate (ADR 0017), so a
+        // certificate-bound client must not send a DPoP proof.
+        if p.tls_client_certificate_bound_access_tokens && (!has_cert || has_dpop) {
+            return Err(OAuthError::InvalidRequest);
+        }
+        if self.config.require_sender_constrained_tokens && !has_dpop && !has_cert {
+            return Err(OAuthError::InvalidRequest);
+        }
+        Ok(())
+    }
+
+    /// `tls_client_auth` needs configured trust anchors (ADR 0019).
+    fn tls_client_auth_available(&self, client: &Client) -> bool {
+        !matches!(client.token_endpoint_auth, TokenEndpointAuth::TlsClientAuth { .. })
+            || !self.config.tls_client_auth_trust_anchors.is_empty()
+    }
+
     fn validate_client_metadata(client: &Client) -> bool {
+        if !client.policy.is_consistent() {
+            return false;
+        }
         match &client.token_endpoint_auth {
+            // Request objects are verified with a signing JWKS (ADR 0015).
+            TokenEndpointAuth::SelfSignedTlsClientAuth { cert_thumbprints } => {
+                !cert_thumbprints.is_empty() && !client.require_signed_request_object
+            }
+            TokenEndpointAuth::TlsClientAuth { subject } => {
+                subject.is_valid() && !client.require_signed_request_object
+            }
             // A public client has no keys to sign request objects with and
             // cannot authenticate to the introspection endpoint.
             TokenEndpointAuth::None => {
@@ -453,6 +546,7 @@ impl AuthorizationServer {
         if client.client_id.trim().is_empty()
             || (client.redirect_uris.is_empty() && !client.resource_server)
             || !Self::validate_client_metadata(&client)
+            || !self.tls_client_auth_available(&client)
         {
             return Err(AdminError::InvalidRequest);
         }
@@ -774,7 +868,7 @@ impl AuthorizationServer {
     pub fn openid_configuration(&self) -> String {
         let iss = token::json_escape(&self.config.issuer);
         format!(
-            r#"{{"issuer":"{iss}","authorization_endpoint":"{iss}/authorize","token_endpoint":"{iss}/token","userinfo_endpoint":"{iss}/userinfo","revocation_endpoint":"{iss}/revoke","introspection_endpoint":"{iss}/introspect","registration_endpoint":"{iss}/register","pushed_authorization_request_endpoint":"{iss}/par","require_pushed_authorization_requests":{require_par},"authorization_response_iss_parameter_supported":true,"request_parameter_supported":true,"request_uri_parameter_supported":false,"request_object_signing_alg_values_supported":["EdDSA","ES256"],"dpop_signing_alg_values_supported":["EdDSA"],"jwks_uri":"{iss}/.well-known/jwks.json","response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["EdDSA"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none","private_key_jwt"],"token_endpoint_auth_signing_alg_values_supported":["EdDSA","ES256"],"revocation_endpoint_auth_methods_supported":["none","private_key_jwt"],"introspection_endpoint_auth_methods_supported":["private_key_jwt"],"scopes_supported":["openid","profile","email"]}}"#,
+            r#"{{"issuer":"{iss}","authorization_endpoint":"{iss}/authorize","token_endpoint":"{iss}/token","userinfo_endpoint":"{iss}/userinfo","revocation_endpoint":"{iss}/revoke","introspection_endpoint":"{iss}/introspect","registration_endpoint":"{iss}/register","pushed_authorization_request_endpoint":"{iss}/par","require_pushed_authorization_requests":{require_par},"authorization_response_iss_parameter_supported":true,"request_parameter_supported":true,"request_uri_parameter_supported":false,"request_object_signing_alg_values_supported":["EdDSA","ES256"],"dpop_signing_alg_values_supported":["EdDSA"],"jwks_uri":"{iss}/.well-known/jwks.json","response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["EdDSA"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none","private_key_jwt","self_signed_tls_client_auth","tls_client_auth"],"token_endpoint_auth_signing_alg_values_supported":["EdDSA","ES256"],"revocation_endpoint_auth_methods_supported":["none","private_key_jwt","self_signed_tls_client_auth","tls_client_auth"],"introspection_endpoint_auth_methods_supported":["private_key_jwt","self_signed_tls_client_auth","tls_client_auth"],"tls_client_certificate_bound_access_tokens":true,"scopes_supported":["openid","profile","email"]}}"#,
             require_par = if self.config.require_par {
                 "true"
             } else {
@@ -800,8 +894,25 @@ impl AuthorizationServer {
                 client_auth::parse_client_jwks(jwks)?;
                 TokenEndpointAuth::PrivateKeyJwt { jwks: jwks.clone() }
             }
+            (Some("self_signed_tls_client_auth"), Some(jwks)) => {
+                TokenEndpointAuth::SelfSignedTlsClientAuth {
+                    cert_thumbprints: mtls::thumbprints_from_jwks(jwks)?,
+                }
+            }
+            (Some("tls_client_auth"), None) => TokenEndpointAuth::TlsClientAuth {
+                subject: req
+                    .tls_client_auth_subject
+                    .clone()
+                    .ok_or(OAuthError::InvalidRequest)?,
+            },
             _ => return Err(OAuthError::InvalidRequest),
         };
+        // The subject only belongs with `tls_client_auth`.
+        if req.tls_client_auth_subject.is_some()
+            && !matches!(token_endpoint_auth, TokenEndpointAuth::TlsClientAuth { .. })
+        {
+            return Err(OAuthError::InvalidRequest);
+        }
         let token_endpoint_auth_method = token_endpoint_auth.method();
         let client_id = Self::new_jti().map_err(|_| OAuthError::ServerError)?;
         let client = Client {
@@ -812,8 +923,9 @@ impl AuthorizationServer {
             require_signed_request_object: req.require_signed_request_object,
             // RFC 7591 registration cannot grant the resource-server role.
             resource_server: false,
+            policy: req.policy,
         };
-        if !Self::validate_client_metadata(&client) {
+        if !Self::validate_client_metadata(&client) || !self.tls_client_auth_available(&client) {
             return Err(OAuthError::InvalidRequest);
         }
         if !self.clients.lock().expect("clients lock").insert(client) {
@@ -825,6 +937,7 @@ impl AuthorizationServer {
             client_name: req.client_name.clone(),
             token_endpoint_auth_method,
             require_signed_request_object: req.require_signed_request_object,
+            policy: req.policy,
         })
     }
 
@@ -876,6 +989,7 @@ impl AuthorizationServer {
         name: Option<&str>,
         email: Option<&str>,
         cnf_jkt: Option<&str>,
+        cnf_x5t_s256: Option<&str>,
         now: i64,
     ) -> Result<(String, i64), OAuthError> {
         let exp = now.saturating_add(self.config.access_token_ttl_secs);
@@ -895,6 +1009,7 @@ impl AuthorizationServer {
                 name,
                 email,
                 cnf_jkt,
+                cnf_x5t_s256,
                 iat: now,
                 exp,
             },
@@ -979,13 +1094,14 @@ impl AuthorizationServer {
     pub fn push_authorization(
         &self,
         req: &AuthorizeRequest,
-        client_auth: &ClientAssertion,
+        client_auth: &ClientCredentials,
         now: i64,
     ) -> Result<ParSuccess, OAuthError> {
         self.authenticate_client(
             &req.client_id,
             client_auth.client_assertion_type.as_deref(),
             client_auth.client_assertion.as_deref(),
+            client_auth.tls_client_cert.as_deref(),
             now,
         )?;
         if req.request_uri.is_some() {
@@ -1044,6 +1160,14 @@ impl AuthorizationServer {
             return self.validate_authorize_params(&expanded);
         }
         if self.config.require_par {
+            return Err(OAuthError::InvalidRequest);
+        }
+        // RFC 9126 §6 per-client requirement (ADR 0018). Unknown clients fall
+        // through and fail in `validate_authorize_params`.
+        if matches!(
+            self.lookup_client(&req.client_id),
+            Ok(c) if c.policy.require_pushed_authorization_requests
+        ) {
             return Err(OAuthError::InvalidRequest);
         }
         self.check_signed_request_required(req)?;
@@ -1130,11 +1254,32 @@ impl AuthorizationServer {
         dpop_proof: Option<&str>,
         token_htu: &str,
     ) -> Result<TokenSuccess, OAuthError> {
+        self.exchange_token_tls(req, now, dpop_proof, token_htu, None)
+    }
+
+    /// [`Self::exchange_token`] over a TLS connection that may carry a client
+    /// certificate (RFC 8705, ADR 0017). The certificate authenticates
+    /// `self_signed_tls_client_auth` clients and, when no DPoP proof is sent,
+    /// binds the access token (`cnf.x5t#S256`) and refresh family to it.
+    pub fn exchange_token_tls(
+        &self,
+        req: &TokenRequest,
+        now: i64,
+        dpop_proof: Option<&str>,
+        token_htu: &str,
+        tls_client_cert: Option<&[u8]>,
+    ) -> Result<TokenSuccess, OAuthError> {
         match req.grant_type.as_str() {
-            "authorization_code" => {
-                self.exchange_authorization_code(req, now, dpop_proof, token_htu)
+            "authorization_code" => self.exchange_authorization_code(
+                req,
+                now,
+                dpop_proof,
+                token_htu,
+                tls_client_cert,
+            ),
+            "refresh_token" => {
+                self.exchange_refresh_token(req, now, dpop_proof, token_htu, tls_client_cert)
             }
-            "refresh_token" => self.exchange_refresh_token(req, now, dpop_proof, token_htu),
             _ => Err(OAuthError::UnsupportedGrantType),
         }
     }
@@ -1145,18 +1290,27 @@ impl AuthorizationServer {
         now: i64,
         dpop_proof: Option<&str>,
         token_htu: &str,
+        tls_client_cert: Option<&[u8]>,
     ) -> Result<TokenSuccess, OAuthError> {
-        self.authenticate_client(
+        let client = self.authenticate_client(
             &req.client_id,
             req.client_assertion_type.as_deref(),
             req.client_assertion.as_deref(),
+            tls_client_cert,
             now,
         )?;
+        self.check_sender_constraint(&client, dpop_proof, tls_client_cert)?;
 
         // DPoP (including nonce challenge) before redeem so `use_dpop_nonce`
         // does not consume the authorization code.
         let (jkt, dpop_nonce) = self.resolve_dpop(dpop_proof, token_htu, now)?;
         let token_type = if jkt.is_some() { "DPoP" } else { "Bearer" };
+        // RFC 8705 §3: bind to the TLS certificate unless DPoP already binds.
+        let x5t = if jkt.is_none() {
+            tls_client_cert.map(mtls::cert_thumbprint)
+        } else {
+            None
+        };
 
         let mut store = self.codes.lock().map_err(|_| OAuthError::ServerError)?;
         let record = store.redeem(&req.code, now)?;
@@ -1174,6 +1328,7 @@ impl AuthorizationServer {
             record.name.as_deref(),
             record.email.as_deref(),
             jkt.as_deref(),
+            x5t.as_deref(),
             now,
         )?;
 
@@ -1211,6 +1366,7 @@ impl AuthorizationServer {
             record.email.clone(),
             refresh_exp,
             jkt.clone(),
+            x5t,
         )?;
 
         Ok(TokenSuccess {
@@ -1229,25 +1385,35 @@ impl AuthorizationServer {
         now: i64,
         dpop_proof: Option<&str>,
         token_htu: &str,
+        tls_client_cert: Option<&[u8]>,
     ) -> Result<TokenSuccess, OAuthError> {
-        self.authenticate_client(
+        let client = self.authenticate_client(
             &req.client_id,
             req.client_assertion_type.as_deref(),
             req.client_assertion.as_deref(),
+            tls_client_cert,
             now,
         )?;
+        self.check_sender_constraint(&client, dpop_proof, tls_client_cert)?;
         if req.refresh_token.is_empty() {
             return Err(OAuthError::InvalidRequest);
         }
 
         // Verify DPoP against the bound jkt before rotate so a failed proof
         // does not consume the presented refresh token.
-        let bound_jkt = {
+        let (bound_jkt, bound_x5t) = {
             let store = self.refresh.lock().map_err(|_| OAuthError::ServerError)?;
             store
                 .get_active(&req.refresh_token)
-                .and_then(|r| r.dpop_jkt.clone())
+                .map(|r| (r.dpop_jkt.clone(), r.mtls_x5t.clone()))
+                .unwrap_or_default()
         };
+        let presented_x5t = tls_client_cert.map(mtls::cert_thumbprint);
+        if let Some(bound) = bound_x5t.as_deref() {
+            if presented_x5t.as_deref() != Some(bound) {
+                return Err(OAuthError::InvalidGrant);
+            }
+        }
         let (jkt, dpop_nonce) = self.resolve_dpop(dpop_proof, token_htu, now)?;
         if let Some(bound) = bound_jkt.as_deref() {
             match jkt.as_deref() {
@@ -1263,6 +1429,7 @@ impl AuthorizationServer {
         drop(store);
 
         let token_type = if jkt.is_some() { "DPoP" } else { "Bearer" };
+        let x5t = if jkt.is_none() { presented_x5t } else { None };
 
         let (access_token, _) = self.mint_access(
             &record.subject,
@@ -1271,6 +1438,7 @@ impl AuthorizationServer {
             record.name.as_deref(),
             record.email.as_deref(),
             jkt.as_deref(),
+            x5t.as_deref(),
             now,
         )?;
 
@@ -1294,7 +1462,29 @@ impl AuthorizationServer {
         dpop_proof: Option<&str>,
         userinfo_htu: &str,
     ) -> Result<UserInfo, OAuthError> {
+        self.userinfo_tls(access_token, now, dpop_proof, userinfo_htu, None)
+    }
+
+    /// [`Self::userinfo`] with the caller's TLS client certificate. A token
+    /// with `cnf.x5t#S256` requires the matching certificate (RFC 8705 §3).
+    pub fn userinfo_tls(
+        &self,
+        access_token: &str,
+        now: i64,
+        dpop_proof: Option<&str>,
+        userinfo_htu: &str,
+        tls_client_cert: Option<&[u8]>,
+    ) -> Result<UserInfo, OAuthError> {
         let claims = self.verify_access_claims(access_token, now)?;
+        if let Some(x5t) = claims
+            .get("cnf")
+            .and_then(|c| c.get("x5t#S256"))
+            .and_then(|v| v.as_str())
+        {
+            if tls_client_cert.map(mtls::cert_thumbprint).as_deref() != Some(x5t) {
+                return Err(OAuthError::InvalidToken);
+            }
+        }
         if let Some(jkt) = claims
             .get("cnf")
             .and_then(|c| c.get("jkt"))
@@ -1340,7 +1530,7 @@ impl AuthorizationServer {
         token: &str,
         hint: TokenTypeHint,
         client_id: &str,
-        client_auth: &ClientAssertion,
+        client_auth: &ClientCredentials,
         now: i64,
     ) -> Result<(), OAuthError> {
         // RFC 7009 §2.1: confidential clients authenticate (ADR 0014).
@@ -1348,6 +1538,7 @@ impl AuthorizationServer {
             client_id,
             client_auth.client_assertion_type.as_deref(),
             client_auth.client_assertion.as_deref(),
+            client_auth.tls_client_cert.as_deref(),
             now,
         )?;
         if token.is_empty() {
@@ -1398,13 +1589,14 @@ impl AuthorizationServer {
         token: &str,
         hint: TokenTypeHint,
         caller_client_id: &str,
-        client_auth: &ClientAssertion,
+        client_auth: &ClientCredentials,
         now: i64,
     ) -> Result<Introspection, OAuthError> {
         let caller = self.authenticate_client(
             caller_client_id,
             client_auth.client_assertion_type.as_deref(),
             client_auth.client_assertion.as_deref(),
+            client_auth.tls_client_cert.as_deref(),
             now,
         )?;
         if caller.token_endpoint_auth == TokenEndpointAuth::None {
@@ -1447,6 +1639,8 @@ impl AuthorizationServer {
                         exp: Some(rec.expires_at),
                         iat: None,
                         token_type: Some("refresh_token"),
+                        cnf_jkt: rec.dpop_jkt.clone(),
+                        cnf_x5t_s256: rec.mtls_x5t.clone(),
                     });
                 }
             }
@@ -1458,6 +1652,14 @@ impl AuthorizationServer {
         if try_access {
             match self.verify_access_claims(token, now) {
                 Ok(claims) => {
+                    let cnf = |name: &str| {
+                        claims
+                            .get("cnf")
+                            .and_then(|c| c.get(name))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned)
+                    };
+                    let cnf_jkt = cnf("jkt");
                     return Ok(Introspection {
                         active: true,
                         client_id: claims
@@ -1471,7 +1673,10 @@ impl AuthorizationServer {
                             .map(str::to_owned),
                         exp: claims.get("exp").and_then(|v| v.as_i64()),
                         iat: claims.get("iat").and_then(|v| v.as_i64()),
-                        token_type: Some("Bearer"),
+                        // RFC 9449 §6.2: DPoP-bound access tokens are type DPoP.
+                        token_type: Some(if cnf_jkt.is_some() { "DPoP" } else { "Bearer" }),
+                        cnf_jkt,
+                        cnf_x5t_s256: cnf("x5t#S256"),
                     });
                 }
                 Err(_) => return Ok(Introspection::inactive()),
@@ -1778,7 +1983,7 @@ mod tests {
                     request_uri: None,
                     request: None,
                 },
-                &ClientAssertion::default(),
+                &ClientCredentials::default(),
                 1_000,
             )
             .unwrap();
@@ -1867,7 +2072,7 @@ mod tests {
                     request_uri: None,
                     request: None,
                 },
-                &ClientAssertion::default(),
+                &ClientCredentials::default(),
                 1_000,
             )
             .unwrap();
@@ -1945,7 +2150,7 @@ mod tests {
         srv.revoke(
             &tok.access_token,
             TokenTypeHint::AccessToken,
-            "spa", &ClientAssertion::default(),
+            "spa", &ClientCredentials::default(),
             1_001,
         )
         .unwrap();
@@ -2280,7 +2485,7 @@ mod tests {
                 1_001, None, "https://auth.example/token")
             .unwrap();
         let rt = tok.refresh_token.unwrap();
-        srv.revoke(&rt, TokenTypeHint::RefreshToken, "spa", &ClientAssertion::default(), 1_001)
+        srv.revoke(&rt, TokenTypeHint::RefreshToken, "spa", &ClientCredentials::default(), 1_001)
             .unwrap();
         assert!(!srv
             .introspect_token(&rt, TokenTypeHint::RefreshToken, 1_001)
@@ -2392,13 +2597,14 @@ mod tests {
 
         // RFC 7009: revocation needs client authentication too.
         assert_eq!(
-            srv.revoke(&rt, TokenTypeHint::RefreshToken, "svc", &ClientAssertion::default(), 1_003),
+            srv.revoke(&rt, TokenTypeHint::RefreshToken, "svc", &ClientCredentials::default(), 1_003),
             Err(OAuthError::InvalidClient)
         );
         assert!(srv.introspect_token(&rt, TokenTypeHint::RefreshToken, 1_003).unwrap().active);
-        let auth = ClientAssertion {
+        let auth = ClientCredentials {
             client_assertion_type: Some(CLIENT_ASSERTION_TYPE_JWT_BEARER.into()),
             client_assertion: Some(client_assertion(&key, "https://auth.example", "j3", 1_060)),
+            tls_client_cert: None,
         };
         srv.revoke(&rt, TokenTypeHint::RefreshToken, "svc", &auth, 1_003)
             .unwrap();
@@ -2409,8 +2615,13 @@ mod tests {
     fn discovery_and_registration_advertise_private_key_jwt() {
         let srv = server();
         let doc = srv.openid_configuration();
-        assert!(doc.contains(r#""token_endpoint_auth_methods_supported":["none","private_key_jwt"]"#));
-        assert!(doc.contains(r#""introspection_endpoint_auth_methods_supported":["private_key_jwt"]"#));
+        assert!(doc.contains(
+            r#""token_endpoint_auth_methods_supported":["none","private_key_jwt","self_signed_tls_client_auth","tls_client_auth"]"#
+        ));
+        assert!(doc.contains(r#""tls_client_certificate_bound_access_tokens":true"#));
+        assert!(doc.contains(
+            r#""introspection_endpoint_auth_methods_supported":["private_key_jwt","self_signed_tls_client_auth","tls_client_auth"]"#
+        ));
         let (_, key) = confidential_server();
         let kid = key.public.thumbprint();
         let jwks = format!(r#"{{"keys":[{{"kid":"{kid}",{}]}}"#, &key.public.canonical_json()[1..]);
@@ -2421,6 +2632,8 @@ mod tests {
                 token_endpoint_auth_method: Some("private_key_jwt".into()),
                 jwks: Some(jwks.clone()),
                 require_signed_request_object: false,
+                policy: Default::default(),
+                tls_client_auth_subject: None,
             })
             .unwrap();
         assert_eq!(ok.token_endpoint_auth_method, "private_key_jwt");
@@ -2431,6 +2644,8 @@ mod tests {
                 token_endpoint_auth_method: None,
                 jwks: Some(jwks),
                 require_signed_request_object: false,
+                policy: Default::default(),
+                tls_client_auth_subject: None,
             }),
             Err(OAuthError::InvalidRequest)
         );
@@ -2464,5 +2679,65 @@ mod tests {
             srv.create_client(admin, Client::private_key_jwt("c", Vec::new(), jwks)),
             Err(AdminError::InvalidRequest)
         );
+    }
+
+    #[test]
+    fn introspection_reports_dpop_binding() {
+        let srv = server();
+        let verifier = "d".repeat(43);
+        let mut p = pending(&srv);
+        p.code_challenge = pkce::challenge_s256(&verifier).unwrap();
+        let code = srv
+            .finish_authorize(p, &LoginSubject::new("alice"), 1_000)
+            .unwrap()
+            .code;
+        let htu = "https://auth.example/token";
+        let key = generate_signing_key(Alg::EdDSA).unwrap();
+        let x = match &key.public {
+            PublicKey::Ed25519 { x } => b64url::encode(x),
+            _ => unreachable!(),
+        };
+        let nonce = srv.dpop_nonce().unwrap();
+        let header = format!(
+            r#"{{"typ":"dpop+jwt","alg":"EdDSA","jwk":{{"kty":"OKP","crv":"Ed25519","x":"{x}"}}}}"#
+        );
+        let payload = format!(
+            r#"{{"htm":"POST","htu":"{htu}","iat":1001,"jti":"i1","nonce":"{nonce}"}}"#
+        );
+        let input = format!(
+            "{}.{}",
+            b64url::encode(header.as_bytes()),
+            b64url::encode(payload.as_bytes())
+        );
+        let sig = jose::signing::sign(Alg::EdDSA, &key.pkcs8, input.as_bytes()).unwrap();
+        let proof = format!("{input}.{}", b64url::encode(&sig));
+        let tok = srv
+            .exchange_token(
+                &TokenRequest {
+                    grant_type: "authorization_code".into(),
+                    code,
+                    redirect_uri: "https://app.example/cb".into(),
+                    client_id: "spa".into(),
+                    code_verifier: verifier,
+                    refresh_token: String::new(),
+                    client_assertion_type: None,
+                    client_assertion: None,
+                },
+                1_001,
+                Some(&proof),
+                htu,
+            )
+            .unwrap();
+        let jkt = key.public.thumbprint();
+        let at = srv
+            .introspect_token(&tok.access_token, TokenTypeHint::AccessToken, 1_001)
+            .unwrap();
+        assert_eq!(at.token_type, Some("DPoP"));
+        assert_eq!(at.cnf_jkt.as_deref(), Some(jkt.as_str()));
+        assert_eq!(at.cnf_x5t_s256, None);
+        let rt = srv
+            .introspect_token(&tok.refresh_token.unwrap(), TokenTypeHint::RefreshToken, 1_001)
+            .unwrap();
+        assert_eq!(rt.cnf_jkt.as_deref(), Some(jkt.as_str()));
     }
 }

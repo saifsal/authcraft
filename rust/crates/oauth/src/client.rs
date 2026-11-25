@@ -1,6 +1,7 @@
 //! Registered OAuth clients (ADR 0005 / ADR 0011 / ADR 0014).
 
 use crate::error::OAuthError;
+use crate::mtls::TlsClientAuthSubject;
 
 /// How a client authenticates at the token endpoint (ADR 0014).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -11,6 +12,13 @@ pub enum TokenEndpointAuth {
     /// Confidential client (`private_key_jwt`, RFC 7523) with its public JWKS
     /// document as registered.
     PrivateKeyJwt { jwks: String },
+    /// Confidential client (`self_signed_tls_client_auth`, RFC 8705 §2.2)
+    /// identified by the `x5t#S256` thumbprints of its registered
+    /// certificates (ADR 0017).
+    SelfSignedTlsClientAuth { cert_thumbprints: Vec<String> },
+    /// Confidential client (`tls_client_auth`, RFC 8705 §2.1) holding a
+    /// certificate from a CA the AS trusts, with this subject (ADR 0019).
+    TlsClientAuth { subject: TlsClientAuthSubject },
 }
 
 impl TokenEndpointAuth {
@@ -19,7 +27,31 @@ impl TokenEndpointAuth {
         match self {
             TokenEndpointAuth::None => "none",
             TokenEndpointAuth::PrivateKeyJwt { .. } => "private_key_jwt",
+            TokenEndpointAuth::SelfSignedTlsClientAuth { .. } => "self_signed_tls_client_auth",
+            TokenEndpointAuth::TlsClientAuth { .. } => "tls_client_auth",
         }
+    }
+}
+
+/// Per-client enforcement metadata (ADR 0018). Each flag uses the RFC client
+/// metadata name and makes an optional mechanism mandatory for that client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClientPolicy {
+    /// RFC 9126 §6: authorize parameters must come through PAR.
+    pub require_pushed_authorization_requests: bool,
+    /// RFC 9449 §5.2: every token request must carry a DPoP proof.
+    pub dpop_bound_access_tokens: bool,
+    /// RFC 8705 §3.4: every token request must present a TLS client
+    /// certificate, and tokens are bound to it.
+    pub tls_client_certificate_bound_access_tokens: bool,
+}
+
+impl ClientPolicy {
+    /// DPoP and certificate binding are mutually exclusive for one client:
+    /// with both, DPoP would win and the certificate requirement would be
+    /// meaningless.
+    pub fn is_consistent(&self) -> bool {
+        !(self.dpop_bound_access_tokens && self.tls_client_certificate_bound_access_tokens)
     }
 }
 
@@ -37,6 +69,8 @@ pub struct Client {
     /// resource, ADR 0016). Set only through the admin API; requires
     /// `private_key_jwt`. Other clients introspect only their own tokens.
     pub resource_server: bool,
+    /// Enforcement flags (ADR 0018).
+    pub policy: ClientPolicy,
 }
 
 impl Client {
@@ -49,6 +83,33 @@ impl Client {
             token_endpoint_auth: TokenEndpointAuth::None,
             require_signed_request_object: false,
             resource_server: false,
+            policy: ClientPolicy::default(),
+        }
+    }
+
+    /// A confidential client that authenticates with a self-signed TLS client
+    /// certificate (RFC 8705 §2.2); `cert_thumbprints` are `x5t#S256` values.
+    pub fn self_signed_tls(
+        client_id: impl Into<String>,
+        redirect_uris: Vec<String>,
+        cert_thumbprints: Vec<String>,
+    ) -> Self {
+        Self {
+            token_endpoint_auth: TokenEndpointAuth::SelfSignedTlsClientAuth { cert_thumbprints },
+            ..Self::new(client_id, redirect_uris)
+        }
+    }
+
+    /// A confidential client that authenticates with a CA-issued TLS client
+    /// certificate whose SAN matches `subject` (RFC 8705 §2.1).
+    pub fn tls_client_auth(
+        client_id: impl Into<String>,
+        redirect_uris: Vec<String>,
+        subject: TlsClientAuthSubject,
+    ) -> Self {
+        Self {
+            token_endpoint_auth: TokenEndpointAuth::TlsClientAuth { subject },
+            ..Self::new(client_id, redirect_uris)
         }
     }
 

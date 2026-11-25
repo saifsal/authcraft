@@ -58,6 +58,14 @@ fn introspect_vectors_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../testvectors/introspect")
 }
 
+fn mtls_vectors_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../testvectors/mtls")
+}
+
+fn enforcement_vectors_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../testvectors/enforcement")
+}
+
 fn dcr_vectors_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../testvectors/dcr")
 }
@@ -130,19 +138,20 @@ fn client_assertion_for(
     client_id: &str,
     jti: &str,
     now: i64,
-) -> oauth::ClientAssertion {
+) -> oauth::ClientCredentials {
     let kid = key.public.thumbprint();
     let header = format!(r#"{{"alg":"EdDSA","kid":"{kid}"}}"#);
     let exp = now + 60;
     let payload = format!(
         r#"{{"iss":"{client_id}","sub":"{client_id}","aud":"https://auth.example","jti":"{jti}","exp":{exp}}}"#
     );
-    oauth::ClientAssertion {
+    oauth::ClientCredentials {
         client_assertion_type: Some(oauth::CLIENT_ASSERTION_TYPE_JWT_BEARER.into()),
         client_assertion: Some(
             signing::sign_compact(Alg::EdDSA, &key.pkcs8, header.as_bytes(), payload.as_bytes())
                 .unwrap(),
         ),
+        tls_client_cert: None,
     }
 }
 
@@ -435,7 +444,7 @@ fn run_token_lifecycle_vector(path: &Path) {
             srv.revoke(
                 &first.access_token,
                 oauth::TokenTypeHint::AccessToken,
-                client_id, &oauth::ClientAssertion::default(),
+                client_id, &oauth::ClientCredentials::default(),
                 now_token,
             )
             .unwrap();
@@ -448,7 +457,7 @@ fn run_token_lifecycle_vector(path: &Path) {
             );
         }
         "revoke_refresh" => {
-            srv.revoke(&rt, oauth::TokenTypeHint::RefreshToken, client_id, &oauth::ClientAssertion::default(), now_token)
+            srv.revoke(&rt, oauth::TokenTypeHint::RefreshToken, client_id, &oauth::ClientCredentials::default(), now_token)
                 .unwrap();
             assert!(!introspect(&rt, oauth::TokenTypeHint::RefreshToken).active);
         }
@@ -576,7 +585,7 @@ fn run_par_vector(path: &Path) {
                 request_uri: None,
                 request: None,
             },
-            &oauth::ClientAssertion::default(),
+            &oauth::ClientCredentials::default(),
             now_par,
         )
         .unwrap_or_else(|e| panic!("{case}: par: {e}"));
@@ -925,6 +934,7 @@ fn run_admin_vector(path: &Path) {
                     token_endpoint_auth: Default::default(),
                     require_signed_request_object: false,
                     resource_server: false,
+                    policy: Default::default(),
                 },
             )
             .unwrap_or_else(|e| panic!("{case}: {e}"));
@@ -1010,6 +1020,31 @@ fn run_dcr_vector(path: &Path) {
                     .map(str::to_owned),
                 jwks: optional_string(steps, "jwks").map(str::to_owned),
                 require_signed_request_object: bool_field(steps, "require_signed_request_object"),
+                policy: oauth::ClientPolicy {
+                    require_pushed_authorization_requests: bool_field(
+                        steps,
+                        "require_pushed_authorization_requests",
+                    ),
+                    dpop_bound_access_tokens: bool_field(steps, "dpop_bound_access_tokens"),
+                    tls_client_certificate_bound_access_tokens: bool_field(
+                        steps,
+                        "tls_client_certificate_bound_access_tokens",
+                    ),
+                },
+                tls_client_auth_subject: match oauth::mtls::TlsClientAuthSubject::from_metadata(
+                    optional_string(steps, "tls_client_auth_subject_dn"),
+                    optional_string(steps, "tls_client_auth_san_dns"),
+                    optional_string(steps, "tls_client_auth_san_uri"),
+                    optional_string(steps, "tls_client_auth_san_ip"),
+                    optional_string(steps, "tls_client_auth_san_email"),
+                ) {
+                    Ok(subject) => subject,
+                    Err(e) => {
+                        assert!(!bool_field(expect, "ok"), "{case}: {e}");
+                        assert_eq!(e.code(), string(expect, "error"), "{case}");
+                        return;
+                    }
+                },
             });
             if bool_field(expect, "ok") {
                 result.unwrap_or_else(|e| panic!("{case}: {e}"));
@@ -1027,6 +1062,8 @@ fn run_dcr_vector(path: &Path) {
                     token_endpoint_auth_method: Some("none".into()),
                     jwks: None,
                     require_signed_request_object: false,
+                    policy: Default::default(),
+                    tls_client_auth_subject: None,
                 })
                 .unwrap_or_else(|e| panic!("{case}: {e}"));
             let client_id = &reg.client_id;
@@ -1154,9 +1191,10 @@ fn run_client_auth_vector(path: &Path) {
             .unwrap_or_else(|e| panic!("{case}: {e}"))
             .code
     };
-    let client_auth = oauth::ClientAssertion {
+    let client_auth = oauth::ClientCredentials {
         client_assertion_type: optional_string(steps, "client_assertion_type").map(str::to_owned),
         client_assertion: optional_string(steps, "client_assertion").map(str::to_owned),
+        tls_client_cert: None,
     };
     let exchange = |code: String| {
         srv.exchange_token(
@@ -1276,10 +1314,11 @@ fn run_jar_vector(path: &Path) {
     let result = match string(steps, "endpoint") {
         "authorize" => srv.begin_authorize(&req, now),
         "par" => {
-            let client_auth = oauth::ClientAssertion {
+            let client_auth = oauth::ClientCredentials {
                 client_assertion_type: optional_string(steps, "client_assertion_type")
                     .map(str::to_owned),
                 client_assertion: optional_string(steps, "client_assertion").map(str::to_owned),
+                tls_client_cert: None,
             };
             srv.push_authorization(&req, &client_auth, now).and_then(|par| {
                 srv.begin_authorize(
@@ -1394,9 +1433,10 @@ fn run_introspect_vector(path: &Path) {
         )
         .unwrap_or_else(|e| panic!("{case}: token: {e}"));
 
-    let caller_auth = oauth::ClientAssertion {
+    let caller_auth = oauth::ClientCredentials {
         client_assertion_type: optional_string(steps, "caller_assertion_type").map(str::to_owned),
         client_assertion: optional_string(steps, "caller_assertion").map(str::to_owned),
+        tls_client_cert: None,
     };
     let result = srv.introspect(
         &tok.access_token,
@@ -1421,5 +1461,341 @@ fn introspect_shared_vectors() {
     assert!(!files.is_empty(), "no introspect vectors");
     for f in files {
         run_introspect_vector(&f);
+    }
+}
+
+/// DER certificates `A` / `B` from `testvectors/mtls/schema.json`.
+fn mtls_certs() -> (Vec<u8>, Vec<u8>) {
+    let (certs, _) = mtls_cert_map();
+    (certs["A"].clone(), certs["B"].clone())
+}
+
+/// Every certificate in `testvectors/mtls/schema.json` by name (self-signed
+/// `A`/`B` and the `pki-*` leaves), plus the `tls_client_auth` trust anchor.
+fn mtls_cert_map() -> (std::collections::HashMap<String, Vec<u8>>, Vec<u8>) {
+    let text = fs::read(mtls_vectors_dir().join("schema.json")).unwrap();
+    let schema = json::parse(&text).unwrap();
+    let mut out = std::collections::HashMap::new();
+    let pki = schema.get("x-authcraft-pki").expect("x-authcraft-pki");
+    for group in [
+        schema.get("x-authcraft-certs").expect("x-authcraft-certs"),
+        pki.get("certs").expect("pki certs"),
+    ] {
+        for (name, c) in group.as_object().expect("cert map") {
+            let der = b64url::decode(string(c, "der_b64url")).unwrap();
+            assert_eq!(oauth::mtls::cert_thumbprint(&der), string(c, "x5t#S256"));
+            out.insert(name.clone(), der);
+        }
+    }
+    let anchor = b64url::decode(string(pki.get("trust_anchor").unwrap(), "der_b64url")).unwrap();
+    (out, anchor)
+}
+
+fn run_mtls_vector(path: &Path) {
+    let case = path.display().to_string();
+    let text = fs::read(path).unwrap_or_else(|e| panic!("{case}: {e}"));
+    let root = json::parse(&text).unwrap_or_else(|e| panic!("{case}: {e}"));
+    assert_eq!(string(&root, "id"), path.file_stem().unwrap().to_str().unwrap());
+    let steps = root.get("steps").expect("steps");
+    let expect = root.get("expect").expect("expect");
+    let client_id = string(steps, "client_id");
+    let redirect_uri = string(steps, "redirect_uri");
+    let verifier = string(steps, "code_verifier");
+    let now_auth = integer(steps, "now_authorize");
+    let now = integer(steps, "now_token");
+
+    let (certs, anchor) = mtls_cert_map();
+    // `Some(None)` = step present with null (no certificate).
+    let cert_step = |name: &str| -> Option<Option<Vec<u8>>> {
+        match steps.get(name)? {
+            Value::Null => Some(None),
+            Value::String(s) => Some(Some(
+                certs.get(s).unwrap_or_else(|| panic!("{case}: unknown cert {s}")).clone(),
+            )),
+            other => panic!("{case}: bad {name}: {other:?}"),
+        }
+    };
+    let mut config = ServerConfig::new("https://auth.example", "api");
+    config.tls_client_auth_trust_anchors = vec![anchor];
+    let pki = |id: &str, subject: oauth::mtls::TlsClientAuthSubject| {
+        Client::tls_client_auth(id, vec!["https://pki.example/cb".into()], subject)
+    };
+    use oauth::mtls::TlsClientAuthSubject as Subject;
+    let srv = AuthorizationServer::new(
+        config,
+        vec![
+            Client::new("spa", vec!["https://app.example/cb".into()]),
+            Client::self_signed_tls(
+                "tls",
+                vec!["https://tls.example/cb".into()],
+                vec![oauth::mtls::cert_thumbprint(&certs["A"])],
+            ),
+            pki("pki", Subject::SanDns("client.example".into())),
+            pki("pki-uri", Subject::SanUri("https://client.example/id".into())),
+            pki("pki-other", Subject::SanDns("other.example".into())),
+        ],
+        generate_signing_key(Alg::EdDSA).expect("key"),
+    );
+    let pending = srv
+        .begin_authorize(
+            &AuthorizeRequest {
+                response_type: "code".into(),
+                client_id: client_id.into(),
+                redirect_uri: redirect_uri.into(),
+                code_challenge: pkce::challenge_s256(verifier).unwrap(),
+                code_challenge_method: "S256".into(),
+                state: None,
+                scope: Some("read".into()),
+                nonce: None,
+                request_uri: None,
+                request: None,
+            },
+            now_auth,
+        )
+        .unwrap_or_else(|e| panic!("{case}: {e}"));
+    let code = srv
+        .finish_authorize(pending, &LoginSubject::new(string(steps, "subject")), now_auth)
+        .unwrap_or_else(|e| panic!("{case}: {e}"))
+        .code;
+
+    let token_htu = "https://auth.example/token";
+    let dpop = bool_field(steps, "dpop").then(|| {
+        let key = generate_signing_key(Alg::EdDSA).unwrap();
+        let nonce = srv.dpop_nonce().unwrap();
+        make_dpop_proof("POST", token_htu, now, "mtls-dpop", &key.pkcs8, &key.public, Some(&nonce))
+    });
+    let assertion = optional_string(steps, "client_assertion").map(str::to_owned);
+    let token_cert = cert_step("token_cert").flatten();
+    let fail = |phase: &str, err: OAuthError| {
+        assert!(!bool_field(expect, "ok"), "{case}: {phase} failed: {err}");
+        assert_eq!(string(expect, "phase"), phase, "{case}");
+        assert_eq!(err.code(), string(expect, "error"), "{case}");
+    };
+
+    let mut tok = match srv.exchange_token_tls(
+        &TokenRequest {
+            grant_type: "authorization_code".into(),
+            code,
+            redirect_uri: redirect_uri.into(),
+            client_id: client_id.into(),
+            code_verifier: verifier.into(),
+            refresh_token: String::new(),
+            client_assertion_type: assertion
+                .as_ref()
+                .map(|_| oauth::CLIENT_ASSERTION_TYPE_JWT_BEARER.to_owned()),
+            client_assertion: assertion,
+        },
+        now,
+        dpop.as_deref(),
+        token_htu,
+        token_cert.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(e) => return fail("token", e),
+    };
+
+    if let Some(cert) = cert_step("userinfo_cert") {
+        if let Err(e) = srv.userinfo_tls(
+            &tok.access_token,
+            now,
+            None,
+            "https://auth.example/userinfo",
+            cert.as_deref(),
+        ) {
+            return fail("userinfo", e);
+        }
+    }
+    if let Some(cert) = cert_step("refresh_cert") {
+        let rt = tok.refresh_token.clone().expect("refresh_token");
+        tok = match srv.exchange_token_tls(
+            &TokenRequest {
+                grant_type: "refresh_token".into(),
+                code: String::new(),
+                redirect_uri: String::new(),
+                client_id: client_id.into(),
+                code_verifier: String::new(),
+                refresh_token: rt,
+                client_assertion_type: None,
+                client_assertion: None,
+            },
+            now,
+            None,
+            token_htu,
+            cert.as_deref(),
+        ) {
+            Ok(t) => t,
+            Err(e) => return fail("refresh", e),
+        };
+    }
+
+    assert!(bool_field(expect, "ok"), "{case}: expected a failure");
+    assert_eq!(tok.token_type, string(expect, "token_type"), "{case}");
+    let payload = tok.access_token.split('.').nth(1).unwrap();
+    let claims = json::parse(&b64url::decode(payload).unwrap()).unwrap();
+    let x5t = claims
+        .get("cnf")
+        .and_then(|c| c.get("x5t#S256"))
+        .and_then(Value::as_str);
+    let want = optional_string(expect, "cnf_x5t").map(|s| oauth::mtls::cert_thumbprint(&certs[s]));
+    assert_eq!(x5t, want.as_deref(), "{case}");
+}
+
+#[test]
+fn mtls_shared_vectors() {
+    let files = load_json_vectors(&mtls_vectors_dir());
+    assert!(!files.is_empty(), "no mtls vectors");
+    for f in files {
+        run_mtls_vector(&f);
+    }
+}
+
+fn run_enforcement_vector(path: &Path) {
+    let case = path.display().to_string();
+    let text = fs::read(path).unwrap_or_else(|e| panic!("{case}: {e}"));
+    let root = json::parse(&text).unwrap_or_else(|e| panic!("{case}: {e}"));
+    assert_eq!(string(&root, "id"), path.file_stem().unwrap().to_str().unwrap());
+    let steps = root.get("steps").expect("steps");
+    let expect = root.get("expect").expect("expect");
+    let client_id = string(steps, "client_id");
+    let redirect_uri = "https://app.example/cb";
+    let verifier = string(steps, "code_verifier");
+    let now_auth = integer(steps, "now_authorize");
+    let now = integer(steps, "now_token");
+
+    let mut config = ServerConfig::new("https://auth.example", "api");
+    config.require_sender_constrained_tokens =
+        bool_field(steps, "server_require_sender_constrained");
+    let with_policy = |id: &str, policy: oauth::ClientPolicy| Client {
+        policy,
+        ..Client::new(id, vec![redirect_uri.into()])
+    };
+    let srv = AuthorizationServer::new(
+        config,
+        vec![
+            Client::new("spa", vec![redirect_uri.into()]),
+            with_policy(
+                "par-only",
+                oauth::ClientPolicy {
+                    require_pushed_authorization_requests: true,
+                    ..Default::default()
+                },
+            ),
+            with_policy(
+                "dpop-only",
+                oauth::ClientPolicy {
+                    dpop_bound_access_tokens: true,
+                    ..Default::default()
+                },
+            ),
+            with_policy(
+                "mtls-only",
+                oauth::ClientPolicy {
+                    tls_client_certificate_bound_access_tokens: true,
+                    ..Default::default()
+                },
+            ),
+        ],
+        generate_signing_key(Alg::EdDSA).expect("key"),
+    );
+    let fail = |phase: &str, err: OAuthError| {
+        assert!(!bool_field(expect, "ok"), "{case}: {phase} failed: {err}");
+        assert_eq!(string(expect, "phase"), phase, "{case}");
+        assert_eq!(err.code(), string(expect, "error"), "{case}");
+    };
+
+    let params = AuthorizeRequest {
+        response_type: "code".into(),
+        client_id: client_id.into(),
+        redirect_uri: redirect_uri.into(),
+        code_challenge: pkce::challenge_s256(verifier).unwrap(),
+        code_challenge_method: "S256".into(),
+        state: None,
+        scope: Some("read".into()),
+        nonce: None,
+        request_uri: None,
+        request: None,
+    };
+    let pending = if bool_field(steps, "use_par") {
+        let par = srv
+            .push_authorization(&params, &oauth::ClientCredentials::default(), now_auth)
+            .unwrap_or_else(|e| panic!("{case}: par: {e}"));
+        srv.begin_authorize(
+            &AuthorizeRequest {
+                request_uri: Some(par.request_uri),
+                ..params.clone()
+            },
+            now_auth,
+        )
+    } else {
+        srv.begin_authorize(&params, now_auth)
+    };
+    let pending = match pending {
+        Ok(p) => p,
+        Err(e) => return fail("authorize", e),
+    };
+    let code = srv
+        .finish_authorize(pending, &LoginSubject::new(string(steps, "subject")), now_auth)
+        .unwrap_or_else(|e| panic!("{case}: {e}"))
+        .code;
+
+    let token_htu = "https://auth.example/token";
+    let dpop_key = generate_signing_key(Alg::EdDSA).unwrap();
+    let make_proof = |jti: &str| {
+        let nonce = srv.dpop_nonce().unwrap();
+        make_dpop_proof("POST", token_htu, now, jti, &dpop_key.pkcs8, &dpop_key.public, Some(&nonce))
+    };
+    let dpop = bool_field(steps, "dpop").then(|| make_proof("enf-1"));
+    let (cert_a, _) = mtls_certs();
+    let cert = optional_string(steps, "token_cert").map(|_| cert_a.clone());
+    let req = TokenRequest {
+        grant_type: "authorization_code".into(),
+        code,
+        redirect_uri: redirect_uri.into(),
+        client_id: client_id.into(),
+        code_verifier: verifier.into(),
+        refresh_token: String::new(),
+        client_assertion_type: None,
+        client_assertion: None,
+    };
+    let tok = match srv.exchange_token_tls(&req, now, dpop.as_deref(), token_htu, cert.as_deref()) {
+        Ok(t) => t,
+        Err(e) => {
+            fail("token", e);
+            // Enforcement runs before redemption: a compliant retry succeeds.
+            let retry_dpop = (client_id == "dpop-only" || client_id == "spa")
+                .then(|| make_proof("enf-retry"));
+            let retry_cert = (client_id == "mtls-only").then(|| cert_a.clone());
+            srv.exchange_token_tls(
+                &req,
+                now,
+                retry_dpop.as_deref(),
+                token_htu,
+                retry_cert.as_deref(),
+            )
+            .unwrap_or_else(|e| panic!("{case}: compliant retry: {e}"));
+            return;
+        }
+    };
+
+    assert!(bool_field(expect, "ok"), "{case}: expected a failure");
+    assert_eq!(tok.token_type, string(expect, "token_type"), "{case}");
+    let payload = tok.access_token.split('.').nth(1).unwrap();
+    let claims = json::parse(&b64url::decode(payload).unwrap()).unwrap();
+    let cnf = claims.get("cnf");
+    match optional_string(expect, "binding") {
+        None => assert!(cnf.is_none(), "{case}: unexpected cnf"),
+        Some(member) => assert!(
+            cnf.and_then(|c| c.get(member)).is_some(),
+            "{case}: missing cnf.{member}"
+        ),
+    }
+}
+
+#[test]
+fn enforcement_shared_vectors() {
+    let files = load_json_vectors(&enforcement_vectors_dir());
+    assert!(!files.is_empty(), "no enforcement vectors");
+    for f in files {
+        run_enforcement_vector(&f);
     }
 }

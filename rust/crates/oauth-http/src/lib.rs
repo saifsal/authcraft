@@ -2,11 +2,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod tls;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Form, Query, State};
+use axum::Extension;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -14,7 +17,7 @@ use axum::{Json, Router};
 use jose::alg::Alg;
 use jose::signing::{generate_signing_key, SigningKey};
 use oauth::{
-    AuthorizationServer, AuthorizeRequest, Client, ClientAssertion, DirectoryBind, DynamicClientRequest,
+    AuthorizationServer, AuthorizeRequest, Client, ClientCredentials, ClientPolicy, DirectoryBind, DynamicClientRequest,
     LoginSubject, OAuthError, OidcRpConfig, PendingAuthorization, ServerConfig, TokenRequest,
     TokenEndpointAuth, TokenTypeHint, DEMO_ADMIN_TOKEN,
 };
@@ -72,8 +75,20 @@ impl AppState {
     }
 
     pub fn demo() -> Self {
+        Self::demo_with_issuer("http://localhost:8089")
+    }
+
+    /// Demo state with a chosen issuer (e.g. `https://localhost:8089` under TLS).
+    pub fn demo_with_issuer(issuer: &str) -> Self {
+        Self::demo_tls(issuer, Vec::new())
+    }
+
+    /// Demo state for HTTPS: `tls_client_cas` are the DER CA certificates
+    /// trusted for `tls_client_auth` (ADR 0019).
+    pub fn demo_tls(issuer: &str, tls_client_cas: Vec<Vec<u8>>) -> Self {
         let key = generate_signing_key(Alg::EdDSA).expect("generate EdDSA key");
-        let mut config = ServerConfig::new("http://localhost:8089", "api");
+        let mut config = ServerConfig::new(issuer, "api");
+        config.tls_client_auth_trust_anchors = tls_client_cas;
         config.admin_token = DEMO_ADMIN_TOKEN.into();
         let state = Self::new(
             config,
@@ -248,16 +263,7 @@ async fn admin_list_clients(State(state): State<AppState>, headers: HeaderMap) -
         Ok(clients) => {
             let body: Vec<_> = clients
                 .into_iter()
-                .map(|c| {
-                    serde_json::json!({
-                        "client_id": c.client_id,
-                        "redirect_uris": c.redirect_uris,
-                        "client_name": c.client_name,
-                        "token_endpoint_auth_method": c.token_endpoint_auth.method(),
-                        "require_signed_request_object": c.require_signed_request_object,
-                        "resource_server": c.resource_server,
-                    })
-                })
+                .map(|c| client_json(&c))
                 .collect();
             Json(body).into_response()
         }
@@ -268,6 +274,16 @@ async fn admin_list_clients(State(state): State<AppState>, headers: HeaderMap) -
         )
             .into_response(),
     }
+}
+
+/// DER bytes of the TLS client leaf certificate for this connection, inserted
+/// as a request extension by [`serve_tls`] (ADR 0017). Absent on plain HTTP,
+/// so a request header can never supply it.
+#[derive(Debug, Clone, Default)]
+pub struct TlsClientCert(pub Option<Vec<u8>>);
+
+fn tls_cert(ext: &Option<Extension<TlsClientCert>>) -> Option<Vec<u8>> {
+    ext.as_ref().and_then(|Extension(c)| c.0.clone())
 }
 
 #[derive(Debug, Deserialize)]
@@ -285,18 +301,102 @@ pub struct AdminCreateClientBody {
     /// May introspect any token (ADR 0016); requires `private_key_jwt`.
     #[serde(default)]
     pub resource_server: bool,
+    #[serde(flatten)]
+    pub policy: PolicyBody,
+    #[serde(flatten)]
+    pub tls_subject: TlsSubjectBody,
 }
 
-/// Maps RFC 7591 `token_endpoint_auth_method` + `jwks` to the client model.
+/// RFC 8705 §2.1.2 `tls_client_auth` subject metadata (ADR 0019).
+#[derive(Debug, Default, Deserialize)]
+pub struct TlsSubjectBody {
+    pub tls_client_auth_subject_dn: Option<String>,
+    pub tls_client_auth_san_dns: Option<String>,
+    pub tls_client_auth_san_uri: Option<String>,
+    pub tls_client_auth_san_ip: Option<String>,
+    pub tls_client_auth_san_email: Option<String>,
+}
+
+impl TlsSubjectBody {
+    fn subject(&self) -> Result<Option<oauth::mtls::TlsClientAuthSubject>, OAuthError> {
+        oauth::mtls::TlsClientAuthSubject::from_metadata(
+            self.tls_client_auth_subject_dn.as_deref(),
+            self.tls_client_auth_san_dns.as_deref(),
+            self.tls_client_auth_san_uri.as_deref(),
+            self.tls_client_auth_san_ip.as_deref(),
+            self.tls_client_auth_san_email.as_deref(),
+        )
+    }
+}
+
+/// RFC 9126 / RFC 9449 / RFC 8705 client metadata flags (ADR 0018).
+#[derive(Debug, Default, Deserialize)]
+pub struct PolicyBody {
+    #[serde(default)]
+    pub require_pushed_authorization_requests: bool,
+    #[serde(default)]
+    pub dpop_bound_access_tokens: bool,
+    #[serde(default)]
+    pub tls_client_certificate_bound_access_tokens: bool,
+}
+
+impl From<&PolicyBody> for ClientPolicy {
+    fn from(b: &PolicyBody) -> Self {
+        ClientPolicy {
+            require_pushed_authorization_requests: b.require_pushed_authorization_requests,
+            dpop_bound_access_tokens: b.dpop_bound_access_tokens,
+            tls_client_certificate_bound_access_tokens: b
+                .tls_client_certificate_bound_access_tokens,
+        }
+    }
+}
+
+/// Admin API view of a client (no key material).
+fn client_json(c: &Client) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "client_id": c.client_id,
+        "redirect_uris": c.redirect_uris,
+        "client_name": c.client_name,
+        "token_endpoint_auth_method": c.token_endpoint_auth.method(),
+        "require_signed_request_object": c.require_signed_request_object,
+        "resource_server": c.resource_server,
+    });
+    policy_json(&mut body, &c.policy);
+    body
+}
+
+/// Echoes a client's policy flags into a JSON response body.
+fn policy_json(body: &mut serde_json::Value, p: &ClientPolicy) {
+    body["require_pushed_authorization_requests"] = p.require_pushed_authorization_requests.into();
+    body["dpop_bound_access_tokens"] = p.dpop_bound_access_tokens.into();
+    body["tls_client_certificate_bound_access_tokens"] =
+        p.tls_client_certificate_bound_access_tokens.into();
+}
+
+/// Maps RFC 7591 `token_endpoint_auth_method`, `jwks`, and the RFC 8705
+/// subject metadata to the client model. `None` means inconsistent metadata.
 fn client_auth_from_body(
     method: Option<&str>,
     jwks: Option<&serde_json::Value>,
+    tls_subject: &TlsSubjectBody,
 ) -> Option<TokenEndpointAuth> {
+    let subject = tls_subject.subject().ok()?;
+    if subject.is_some() != (method == Some("tls_client_auth")) {
+        return None;
+    }
     match (method, jwks) {
         (None | Some("none"), None) => Some(TokenEndpointAuth::None),
+        (Some("tls_client_auth"), None) => {
+            subject.map(|subject| TokenEndpointAuth::TlsClientAuth { subject })
+        }
         (Some("private_key_jwt"), Some(jwks)) => Some(TokenEndpointAuth::PrivateKeyJwt {
             jwks: jwks.to_string(),
         }),
+        (Some("self_signed_tls_client_auth"), Some(jwks)) => {
+            oauth::mtls::thumbprints_from_jwks(&jwks.to_string())
+                .ok()
+                .map(|cert_thumbprints| TokenEndpointAuth::SelfSignedTlsClientAuth { cert_thumbprints })
+        }
         _ => None,
     }
 }
@@ -307,7 +407,11 @@ async fn admin_create_client(
     Json(body): Json<AdminCreateClientBody>,
 ) -> Response {
     let Some(token_endpoint_auth) =
-        client_auth_from_body(body.token_endpoint_auth_method.as_deref(), body.jwks.as_ref())
+        client_auth_from_body(
+        body.token_endpoint_auth_method.as_deref(),
+        body.jwks.as_ref(),
+        &body.tls_subject,
+    )
     else {
         return (
             StatusCode::BAD_REQUEST,
@@ -322,20 +426,10 @@ async fn admin_create_client(
         token_endpoint_auth,
         require_signed_request_object: body.require_signed_request_object,
         resource_server: body.resource_server,
+        policy: (&body.policy).into(),
     };
     match state.server.create_client(admin_bearer(&headers), client) {
-        Ok(c) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({
-                "client_id": c.client_id,
-                "redirect_uris": c.redirect_uris,
-                "client_name": c.client_name,
-                "token_endpoint_auth_method": c.token_endpoint_auth.method(),
-                "require_signed_request_object": c.require_signed_request_object,
-                "resource_server": c.resource_server,
-            })),
-        )
-            .into_response(),
+        Ok(c) => (StatusCode::CREATED, Json(client_json(&c))).into_response(),
         Err(oauth::AdminError::Unauthorized) => admin_unauthorized(),
         Err(oauth::AdminError::Conflict) => (
             StatusCode::CONFLICT,
@@ -501,6 +595,10 @@ pub struct RegisterClientBody {
     /// RFC 9101 §10.5 (ADR 0015 B2).
     #[serde(default)]
     pub require_signed_request_object: bool,
+    #[serde(flatten)]
+    pub policy: PolicyBody,
+    #[serde(flatten)]
+    pub tls_subject: TlsSubjectBody,
 }
 
 async fn register_client(
@@ -513,11 +611,21 @@ async fn register_client(
         token_endpoint_auth_method: body.token_endpoint_auth_method,
         jwks: body.jwks.map(|v| v.to_string()),
         require_signed_request_object: body.require_signed_request_object,
+        policy: (&body.policy).into(),
+        tls_client_auth_subject: match body.tls_subject.subject() {
+            Ok(s) => s,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": err.code() })),
+                )
+                    .into_response()
+            }
+        },
     };
     match state.server.register_client(&req) {
-        Ok(ok) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({
+        Ok(ok) => {
+            let mut body = serde_json::json!({
                 "client_id": ok.client_id,
                 "redirect_uris": ok.redirect_uris,
                 "client_name": ok.client_name,
@@ -525,9 +633,10 @@ async fn register_client(
                 "require_signed_request_object": ok.require_signed_request_object,
                 "grant_types": ["authorization_code", "refresh_token"],
                 "response_types": ["code"],
-            })),
-        )
-            .into_response(),
+            });
+            policy_json(&mut body, &ok.policy);
+            (StatusCode::CREATED, Json(body)).into_response()
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err.code() })),
@@ -536,7 +645,11 @@ async fn register_client(
     }
 }
 
-async fn par(State(state): State<AppState>, Form(form): Form<ParForm>) -> Response {
+async fn par(
+    State(state): State<AppState>,
+    cert: Option<Extension<TlsClientCert>>,
+    Form(form): Form<ParForm>,
+) -> Response {
     let req = AuthorizeRequest {
         response_type: form.response_type.unwrap_or_default(),
         client_id: form.client_id.unwrap_or_default(),
@@ -549,9 +662,10 @@ async fn par(State(state): State<AppState>, Form(form): Form<ParForm>) -> Respon
         request_uri: None,
         request: form.request,
     };
-    let client_auth = ClientAssertion {
+    let client_auth = ClientCredentials {
         client_assertion_type: form.client_assertion_type,
         client_assertion: form.client_assertion,
+        tls_client_cert: tls_cert(&cert),
     };
     match state.server.push_authorization(&req, &client_auth, now_unix()) {
         Ok(ok) => Json(serde_json::json!({
@@ -1210,6 +1324,7 @@ fn dpop_header(headers: &HeaderMap) -> Option<&str> {
 async fn token(
     State(state): State<AppState>,
     headers: HeaderMap,
+    cert: Option<Extension<TlsClientCert>>,
     Form(form): Form<TokenForm>,
 ) -> Response {
     let req = TokenRequest {
@@ -1225,7 +1340,13 @@ async fn token(
     let htu = format!("{}/token", state.server.config.issuer);
     match state
         .server
-        .exchange_token(&req, now_unix(), dpop_header(&headers), &htu)
+        .exchange_token_tls(
+            &req,
+            now_unix(),
+            dpop_header(&headers),
+            &htu,
+            tls_cert(&cert).as_deref(),
+        )
     {
         Ok(tok) => {
             let mut body = serde_json::json!({
@@ -1308,7 +1429,11 @@ fn access_token_from_auth(headers: &HeaderMap) -> Option<&str> {
         .or_else(|| value.strip_prefix("DPoP "))
 }
 
-async fn userinfo(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn userinfo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    cert: Option<Extension<TlsClientCert>>,
+) -> Response {
     let Some(token) = access_token_from_auth(&headers) else {
         return (
             StatusCode::UNAUTHORIZED,
@@ -1324,7 +1449,13 @@ async fn userinfo(State(state): State<AppState>, headers: HeaderMap) -> Response
     let htu = format!("{}/userinfo", state.server.config.issuer);
     match state
         .server
-        .userinfo(token, now_unix(), dpop_header(&headers), &htu)
+        .userinfo_tls(
+            token,
+            now_unix(),
+            dpop_header(&headers),
+            &htu,
+            tls_cert(&cert).as_deref(),
+        )
     {
         Ok(info) => {
             let mut body = serde_json::json!({ "sub": info.sub });
@@ -1369,13 +1500,18 @@ pub struct RevokeForm {
     pub client_assertion: Option<String>,
 }
 
-async fn revoke(State(state): State<AppState>, Form(form): Form<RevokeForm>) -> Response {
+async fn revoke(
+    State(state): State<AppState>,
+    cert: Option<Extension<TlsClientCert>>,
+    Form(form): Form<RevokeForm>,
+) -> Response {
     let client_id = form.client_id.unwrap_or_default();
     let token = form.token.unwrap_or_default();
     let hint = TokenTypeHint::parse(form.token_type_hint.as_deref());
-    let client_auth = ClientAssertion {
+    let client_auth = ClientCredentials {
         client_assertion_type: form.client_assertion_type,
         client_assertion: form.client_assertion,
+        tls_client_cert: tls_cert(&cert),
     };
     // RFC 7009 §2.2: 200 once the client is authenticated, whether or not the
     // token was valid; client authentication failures are `invalid_client`.
@@ -1400,13 +1536,18 @@ pub struct IntrospectForm {
     pub client_assertion: Option<String>,
 }
 
-async fn introspect(State(state): State<AppState>, Form(form): Form<IntrospectForm>) -> Response {
+async fn introspect(
+    State(state): State<AppState>,
+    cert: Option<Extension<TlsClientCert>>,
+    Form(form): Form<IntrospectForm>,
+) -> Response {
     let token = form.token.unwrap_or_default();
     let hint = TokenTypeHint::parse(form.token_type_hint.as_deref());
     let caller = form.client_id.unwrap_or_default();
-    let client_auth = ClientAssertion {
+    let client_auth = ClientCredentials {
         client_assertion_type: form.client_assertion_type,
         client_assertion: form.client_assertion,
+        tls_client_cert: tls_cert(&cert),
     };
     match state
         .server
@@ -1432,6 +1573,17 @@ async fn introspect(State(state): State<AppState>, Form(form): Form<IntrospectFo
                 }
                 if let Some(v) = info.token_type {
                     body["token_type"] = serde_json::Value::String(v.into());
+                }
+                // RFC 9449 §6.2 / RFC 8705 §3.2: report the token binding.
+                let mut cnf = serde_json::Map::new();
+                if let Some(v) = info.cnf_jkt {
+                    cnf.insert("jkt".into(), serde_json::Value::String(v));
+                }
+                if let Some(v) = info.cnf_x5t_s256 {
+                    cnf.insert("x5t#S256".into(), serde_json::Value::String(v));
+                }
+                if !cnf.is_empty() {
+                    body["cnf"] = serde_json::Value::Object(cnf);
                 }
             }
             Json(body).into_response()

@@ -56,6 +56,13 @@ journalctl -u authcraft -n 50 --no-pager
 Sign up at `https://authcraft.accumu.cc/signup` with a real address and check
 that the confirmation mail arrives.
 
+## External APIs
+
+Resend (API key via `LoadCredential`) is the only third-party data plane call.
+OIDC discovery/JWKS fetches are part of the identity protocol and stay on the
+server with confidential-client authentication. There is no keyless public
+upstream that belongs in the browser.
+
 ## Operations
 
 - **State** is in `/var/lib/private/authcraft`: `signing-key.pk8` (the
